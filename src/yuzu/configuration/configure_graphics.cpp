@@ -262,6 +262,12 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 #endif
 
         ConfigurationShared::Widget* widget = [&]() {
+            if (setting->Id() == Settings::values.hdr_reference_white.Id() ||
+                setting->Id() == Settings::values.hdr_peak_luminance.Id()) {
+                return builder.BuildWidget(setting, apply_funcs,
+                                           ConfigurationShared::RequestType::SpinBox, true, 1.0f,
+                                           nullptr, tr("nits"));
+            }
             if (setting->Id() == Settings::values.fsr_sharpening_slider.Id()) {
                 // FSR needs a reversed slider and a 0.5 multiplier
                 return builder.BuildWidget(
@@ -286,6 +292,14 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             connect(nvidia_dlss_checkbox, &QCheckBox::toggled, widget,
                     [this, widget](bool) { widget->setVisible(DlssOn()); });
         }
+        
+        if (setting->Id() == Settings::values.hdr_mode.Id() ||
+            setting->Id() == Settings::values.hdr_swapchain.Id() ||
+            setting->Id() == Settings::values.hdr_reference_white.Id() ||
+            setting->Id() == Settings::values.hdr_peak_luminance.Id()) {
+            hdr_widgets.push_back(widget);
+        }
+        
         if (setting->Id() == Settings::values.nvidia_dlss_quality.Id()) {
             dlss_quality_combobox = widget->combobox;
             dlss_quality_widget = widget;
