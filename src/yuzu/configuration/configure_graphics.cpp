@@ -636,6 +636,9 @@ void ConfigureGraphics::UpdateAPILayout() {
     const auto current_backend = GetCurrentGraphicsBackend();
     const bool is_vulkan = current_backend == Settings::RendererBackend::Vulkan;
     vulkan_device_widget->setVisible(is_vulkan);
+    for (auto* widget : hdr_widgets) {
+        widget->setVisible(is_vulkan);
+    }
     if (is_vulkan && int(vulkan_device) < vulkan_device_combobox->count()) {
         vulkan_device_combobox->setCurrentIndex(vulkan_device);
     }
