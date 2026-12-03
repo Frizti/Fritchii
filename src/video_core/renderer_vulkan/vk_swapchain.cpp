@@ -322,6 +322,10 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     const auto formats{physical_device.GetSurfaceFormatsKHR(VkSurfaceKHR(surface))};
     const auto present_modes = physical_device.GetSurfacePresentModesKHR(VkSurfaceKHR(surface));
 
+    // Keep the SDR choice available even while the active swapchain is HDR.
+    sdr_image_format = ChooseSwapSurfaceFormat(formats, VK_FORMAT_B8G8R8A8_UNORM,
+                                              VK_COLOR_SPACE_SRGB_NONLINEAR_KHR).format;
+    
     has_mailbox = std::find(present_modes.begin(), present_modes.end(), VK_PRESENT_MODE_MAILBOX_KHR)
                   != present_modes.end();
     has_imm = std::find(present_modes.begin(), present_modes.end(),
@@ -330,7 +334,20 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
                                  VK_PRESENT_MODE_FIFO_RELAXED_KHR) != present_modes.end();
 
     const VkCompositeAlphaFlagBitsKHR alpha_flags{ChooseAlphaFlags(capabilities)};
+    / 检查是否开启了 HDR（且不是 Off）
+if (Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off) {
+    const auto hdr_format = ChooseHdrSurfaceFormat(formats, Settings::values.hdr_swapchain.GetValue());
+    if (hdr_format.has_value()) {
+        surface_format = hdr_format.value();
+    } else {
+        // 如果开启了 HDR 但显示器不支持，回退到普通模式
+        LOG_WARNING(Render_Vulkan, "HDR requested but not supported by the display. Falling back to SDR.");
+        surface_format = ChooseSwapSurfaceFormat(formats);
+    }
+} else {
+    // 没开 HDR，用原本的逻辑
     surface_format = ChooseSwapSurfaceFormat(formats);
+}
     present_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
     // For Ocarina of Time's high refresh rate cap (nx2_gsv.h): only FIFO limits it to the display.
     VideoCommon::Nx2Perf::g_present_mode.store(
@@ -439,6 +456,31 @@ void Swapchain::Destroy() {
     present_semaphores.clear();
     render_semaphores.clear();
     swapchain.reset();
+}
+
+void Swapchain::SetHdrMetadata(u16 peak_luminance, u16 reference_white) const {
+    if (!device.IsExtHdrMetadataEnabled() ||
+        surface_format.colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        return;
+    }
+    // The game tone maps to the peak it was told about, so that is the brightest the stream
+    // gets. Mastering primaries are BT.2020 with a D65 white (the colour space's own); the frame
+    // average is not known.
+    const VkHdrMetadataEXT metadata{
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .pNext = nullptr,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = static_cast<float>(peak_luminance),
+        .minLuminance = 0.0f,
+        .maxContentLightLevel = static_cast<float>(peak_luminance),
+        .maxFrameAverageLightLevel = 0.0f,
+    };
+    device.GetLogical().SetHdrMetadataEXT(*swapchain, metadata);
+    LOG_INFO(Render_Vulkan, "HDR10 metadata: peak {} nits (reference white {} nits)",
+             peak_luminance, reference_white);
 }
 
 bool Swapchain::NeedsPresentModeUpdate() const {
