@@ -334,7 +334,7 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
                                  VK_PRESENT_MODE_FIFO_RELAXED_KHR) != present_modes.end();
 
     const VkCompositeAlphaFlagBitsKHR alpha_flags{ChooseAlphaFlags(capabilities)};
-    / 检查是否开启了 HDR（且不是 Off）
+    // 检查是否开启了 HDR（且不是 Off）
 if (Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off) {
     const auto hdr_format = ChooseHdrSurfaceFormat(formats, Settings::values.hdr_swapchain.GetValue());
     if (hdr_format.has_value()) {
@@ -348,6 +348,11 @@ if (Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off) {
     // 没开 HDR，用原本的逻辑
     surface_format = ChooseSwapSurfaceFormat(formats);
 }
+   
+    // ⬇️ 加上这句，同步 HDR 状态给显示器
+    Common::DisplayHdrMonitor::Instance().SetPresentingHdr(surface_format.colorSpace != 
+                                                           VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+   
     present_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
     // For Ocarina of Time's high refresh rate cap (nx2_gsv.h): only FIFO limits it to the display.
     VideoCommon::Nx2Perf::g_present_mode.store(
