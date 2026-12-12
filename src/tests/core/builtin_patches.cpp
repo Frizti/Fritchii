@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include "common/common_funcs.h"
 #include "common/fs/path_util.h"
+#include "common/hex_util.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
@@ -181,10 +182,10 @@ std::vector<u8> MakeMain(const FileSys::PatchManager::BuildID& build_id, u32 wor
     return nso;
 }
 
-u32 WordAt(const std::vector<u8>& nso) {
-    REQUIRE(nso.size() >= PatchOffset + sizeof(u32));
+u32 WordAt(const std::vector<u8>& nso, size_t offset = PatchOffset) {
+    REQUIRE(nso.size() >= offset + sizeof(u32));
     u32 word;
-    std::memcpy(&word, nso.data() + PatchOffset, sizeof(word));
+    std::memcpy(&word, nso.data() + offset, sizeof(word));
     return word;
 }
 
@@ -225,6 +226,20 @@ std::vector<u8> MakeOcarinaMain() {
     header.segments[2].size = 0x100000;
     header.segments[2].bss_size = 0x1000000;
     std::memcpy(nso.data(), &header, sizeof(header));
+    return nso;
+}
+
+/// An NSO large enough to hold the texture-pool routine: the built-in patch writes at
+/// 0x3C46F10, so a normal MakeMain buffer would be far too small.
+std::vector<u8> MakeDynamicMain() {
+    constexpr size_t CallOffset = sizeof(Loader::NSOHeader) + 0xC2A36C;
+    constexpr size_t RoutineOffset = sizeof(Loader::NSOHeader) + 0x3C46F10;
+    std::vector<u8> nso(RoutineOffset + 0x100);
+    Loader::NSOHeader header{};
+    header.magic = Common::MakeMagic('N', 'S', 'O', '0');
+    header.build_id = OcarinaBuildId;
+    std::memcpy(nso.data(), &header, sizeof(header));
+    std::memcpy(nso.data() + CallOffset, &NopInstruction, sizeof(NopInstruction));
     return nso;
 }
 

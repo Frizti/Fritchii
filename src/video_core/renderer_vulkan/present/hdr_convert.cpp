@@ -144,6 +144,39 @@ void HdrConvertPass::Record(const Device& device, Scheduler& scheduler, size_t i
     });
 }
 
+void HdrConvertPass::RecordDirect(const Device& device, vk::CommandBuffer cmdbuf,
+                                  size_t image_index, const HdrConvertParams& params,
+                                  VkImageView input_view, VkFramebuffer framebuffer,
+                                  VkExtent2D extent) {
+    const VkDescriptorSet descriptor_set{m_descriptor_sets[image_index][0]};
+    std::vector<VkDescriptorImageInfo> image_infos;
+    image_infos.reserve(2);
+    const std::array updates{
+        CreateWriteDescriptorSet(image_infos, *m_sampler, input_view, descriptor_set, 0),
+        CreateWriteDescriptorSet(image_infos, *m_sampler, input_view, descriptor_set, 1),
+    };
+    device.GetLogical().UpdateDescriptorSets(updates, {});
+
+    const PushConstants push_constants{
+        .input_encoding = static_cast<u32>(params.input),
+        .output_encoding = static_cast<u32>(params.output),
+        .reference_white = params.reference_white,
+        .peak = params.peak,
+        .nits_per_unit = params.nits_per_unit,
+        .premultiplied = params.premultiplied ? 1U : 0U,
+    };
+    const VkRenderPass renderpass{*m_renderpass};
+    const VkPipeline pipeline{*m_pipeline};
+    const VkPipelineLayout layout{*m_pipeline_layout};
+
+    BeginRenderPass(cmdbuf, renderpass, framebuffer, extent);
+    cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, descriptor_set, {});
+    cmdbuf.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, push_constants);
+    cmdbuf.Draw(3, 1, 0, 0);
+    cmdbuf.EndRenderPass();
+}
+
 HdrConvert::HdrConvert(const Device& device, MemoryAllocator& allocator, size_t image_count,
                        VkExtent2D extent)
     : m_pass(device, image_count, IntermediateFormat), m_extent(extent) {

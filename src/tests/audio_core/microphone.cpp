@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <memory>
 #include <catch2/catch_test_macros.hpp>
 #include "audio_core/sink/input_processing.h"
 #include "common/scope_exit.h"
@@ -22,12 +23,13 @@ TEST_CASE("Microphone PCM conversion, gain and level meter", "[audio_core]") {
 }
 
 TEST_CASE("Capture uses the input sink gain instead of rereading configuration", "[audio][input]") {
-    SysmixTests::Context context;
+    // Context owns a large Core::System; keep it off the test thread's stack.
+    auto context = std::make_unique<SysmixTests::Context>();
     const auto previous_gain = Settings::values.microphone_volume.GetValue();
     SCOPE_EXIT {
         Settings::values.microphone_volume.SetValue(previous_gain);
     };
-    SysmixTests::Stream stream{context.system, AudioCore::Sink::StreamType::In, 2, true};
+    SysmixTests::Stream stream{context->system, AudioCore::Sink::StreamType::In, 2, true};
     stream.SetSystemChannels(2);
     stream.SetDeviceVolume(0.5f);
     Settings::values.microphone_volume.SetValue(200);

@@ -94,4 +94,11 @@ HdrOutput ResolveGuestHdrOutput(const std::optional<DisplayHdrInfo>& display,
                                 Settings::HdrMode mode, u16 peak_setting,
                                 u16 reference_white_setting, bool presenting_hdr);
 
+/// Set by the display service on every composite. `pq` says the guest's layer already holds
+/// PQ-encoded BT.2020 values, so the presenter must not encode the frame a second time.
+/// `image_format` is the raw preference word 6 (1 = RGBA8, 4 = RGB10A2), for diagnostics.
+void NoteGuestLayer(bool pq, u32 image_format);
+[[nodiscard]] bool GuestLayerPq();
+[[nodiscard]] u32 GuestLayerImageFormat();
+
 } // namespace Common

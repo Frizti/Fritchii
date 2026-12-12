@@ -52,6 +52,7 @@ add_executable(tests
     core/nup_validation.cpp
     core/nx_archive.cpp
     frontend_common/nx_archive.cpp
+    ../frontend_common/nx_archive.cpp
     input_common/calibration_lifetime.cpp
     input_common/tas_input.cpp
     video_core/ampere_logged_numeric.cpp
@@ -198,6 +199,14 @@ create_target_directory_groups(tests)
 
 target_link_libraries(tests PRIVATE common core audio_core input_common video_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
+
+# Several tests build large objects (Core::System, GpuSplit) on the test thread's stack.
+# The MSVC default 1 MiB reserve overflows, so give the test host a larger stack (16 MiB).
+# Keep it a single value: the VS generator maps /STACK into StackReserveSize, and a
+# comma-separated "reserve,commit" value is not parsed by MSBuild and gets ignored.
+if (MSVC)
+    target_link_options(tests PRIVATE /STACK:16777216)
+endif()
 
 if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/window_trace.cpp)

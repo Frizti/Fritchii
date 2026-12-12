@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -29,6 +30,7 @@ namespace Vulkan {
 class Device;
 class Scheduler;
 class Swapchain;
+class HdrConvertPass;
 
 struct Frame {
     u32 width;
@@ -99,6 +101,11 @@ private:
 
     void SetImageCount();
 
+    /// Keeps the HDR conversion pipeline and one framebuffer per swapchain image in sync with
+    /// the current swapchain. Returns true when frames must go through the conversion pass.
+    bool EnsureHdrResources();
+    void ReleaseHdrResources();
+
 private:
     const vk::Instance& instance;
     Core::Frontend::EmuWindow& render_window;
@@ -150,6 +157,17 @@ private:
     std::condition_variable shown_cv;
     std::vector<ShownReport> shown_reports;
     std::jthread present_wait_thread;
+
+    // The composited frame is always SDR. When the swapchain is HDR10 or scRGB, it is drawn into
+    // the swapchain through vulkan_hdr_convert.frag instead of being blitted unchanged.
+    std::unique_ptr<HdrConvertPass> hdr_pass;
+    std::vector<vk::ImageView> hdr_image_views;
+    std::vector<vk::Framebuffer> hdr_framebuffers;
+    u64 hdr_swapchain_generation{~0ULL};
+    VkFormat hdr_output_format{VK_FORMAT_UNDEFINED};
+    VkExtent2D hdr_extent{};
+    f32 hdr_reference_white{203.0f};
+    f32 hdr_peak{1000.0f};
 };
 
 } // namespace Vulkan

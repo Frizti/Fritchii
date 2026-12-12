@@ -205,4 +205,22 @@ HdrOutput ResolveGuestHdrOutput(const std::optional<DisplayHdrInfo>& display,
     return output;
 }
 
+namespace {
+std::atomic<bool> g_guest_layer_pq{};
+std::atomic<u32> g_guest_image_format{};
+} // namespace
+
+void NoteGuestLayer(bool pq, u32 image_format) {
+    g_guest_layer_pq.store(pq, std::memory_order_relaxed);
+    g_guest_image_format.store(image_format, std::memory_order_relaxed);
+}
+
+bool GuestLayerPq() {
+    return g_guest_layer_pq.load(std::memory_order_relaxed);
+}
+
+u32 GuestLayerImageFormat() {
+    return g_guest_image_format.load(std::memory_order_relaxed);
+}
+
 } // namespace Common

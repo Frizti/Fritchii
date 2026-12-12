@@ -11,6 +11,13 @@
 #include "common/logging.h"
 #include "video_core/fritchii_price.h"
 
+namespace Common {
+DevicePageFlags g_collected_write_pages{true, true};
+DevicePageFlags g_buffer_write_pages{true};
+DevicePageFlags g_watch_write_pages{false, true};
+DevicePageFlags g_ring_write_pages;
+} // namespace Common
+
 namespace VideoCommon::FritchiiPrice {
 
 namespace {

@@ -491,44 +491,46 @@ TEST_CASE("GpuSplit dispatches count where the back recorded their writes",
     SCOPE_EXIT {
         VideoCore::Nx2Debug::g_experiments[10].store(previous);
     };
-    VideoCommon::GpuSplit split;
-    Access::Initialize(split, f.system, 100);
+    // GpuSplit holds several large arrays (dispatch stamps, dispatch writes, writer ranges).
+    // Keep it off the stack: with Fixture also live, a stack allocation overflows the test fiber.
+    auto split = std::make_unique<VideoCommon::GpuSplit>();
+    Access::Initialize(*split, f.system, 100);
     bool waited = false;
 
     // Sent before the back was told to record (EXP10 just turned on): may write anything.
-    Access::Advance(split, 2);
-    split.NoteDispatchWriter();
-    u64 checked = split.DispatchWriteCount();
-    REQUIRE(split.DispatchesMayWriteSince(100, 0x40000, 0x1000, false, checked, waited) ==
+    Access::Advance(*split, 2);
+    split->NoteDispatchWriter();
+    u64 checked = split->DispatchWriteCount();
+    REQUIRE(split->DispatchesMayWriteSince(100, 0x40000, 0x1000, false, checked, waited) ==
             Check::Unbounded);
 
-    const u64 since = Access::End(split);
-    Access::Consume(split, since);
-    REQUIRE(split.DispatchesMayWriteSince(since, 0x40000, 0x1000, false, checked, waited) ==
+    const u64 since = Access::End(*split);
+    Access::Consume(*split, since);
+    REQUIRE(split->DispatchesMayWriteSince(since, 0x40000, 0x1000, false, checked, waited) ==
             Check::Miss);
 
     // Queued: unknown until the back ran it.
-    const u64 entry = Access::End(split);
-    Access::Advance(split, 2);
-    split.NoteDispatchWriter();
-    REQUIRE(split.DispatchesMayWriteSince(since, 0x40000, 0x1000, false, checked, waited) ==
+    const u64 entry = Access::End(*split);
+    Access::Advance(*split, 2);
+    split->NoteDispatchWriter();
+    REQUIRE(split->DispatchesMayWriteSince(since, 0x40000, 0x1000, false, checked, waited) ==
             Check::Queued);
-    Access::RunDispatch(split, entry, 0x80000, 0x100);
-    Access::Consume(split, Access::End(split));
-    REQUIRE(split.DispatchesMayWriteSince(since, 0x40000, 0x1000, false, checked, waited) ==
+    Access::RunDispatch(*split, entry, 0x80000, 0x100);
+    Access::Consume(*split, Access::End(*split));
+    REQUIRE(split->DispatchesMayWriteSince(since, 0x40000, 0x1000, false, checked, waited) ==
             Check::Miss);
-    REQUIRE(checked == split.DispatchWriteCount());
+    REQUIRE(checked == split->DispatchWriteCount());
     u64 fresh = 0;
-    REQUIRE(split.DispatchesMayWriteSince(since, 0x80000, 0x1000, false, fresh, waited) ==
+    REQUIRE(split->DispatchesMayWriteSince(since, 0x80000, 0x1000, false, fresh, waited) ==
             Check::Overlap);
     // A snapshot taken after it ran.
-    const u64 later = Access::End(split);
-    fresh = split.DispatchWriteCount();
-    REQUIRE(split.DispatchesMayWriteSince(later, 0x80000, 0x1000, false, fresh, waited) ==
+    const u64 later = Access::End(*split);
+    fresh = split->DispatchWriteCount();
+    REQUIRE(split->DispatchesMayWriteSince(later, 0x80000, 0x1000, false, fresh, waited) ==
             Check::Miss);
     REQUIRE_FALSE(waited);
-    REQUIRE(split.GetDispatchStats().sent == 2);
-    REQUIRE(split.GetDispatchStats().bounded == 1);
+    REQUIRE(split->GetDispatchStats().sent == 2);
+    REQUIRE(split->GetDispatchStats().bounded == 1);
 }
 
 TEST_CASE("GpuSplit dispatch preserves mapped uploads and macro boundaries",
@@ -716,17 +718,18 @@ TEST_CASE("GpuSplit CB batching preserves words at the GPU address space end",
     f.memory.Map(0xfffff000, 0x10000, 0x1000, Tegra::PTEKind::PITCH, false);
     for (auto* engine : {&f.slow, &f.fast}) {
         std::memset(backing, 0, 0x1000);
-        VideoCommon::GpuSplit split;
-        Access::Initialize(split, f.system);
-        split.MacroWrite(engine, CbAddressHigh, 0);
-        split.MacroWrite(engine, CbAddressLow, 0xfffffffcu);
-        split.MacroWrite(engine, CbSize, 8);
-        split.MacroWrite(engine, CbOffset, 0);
-        split.MacroWrite(engine, CbData, 0x12345678);
-        split.MacroWrite(engine, CbData + 1, 0x87654321);
+        // GpuSplit holds multi-megabyte arrays; allocate on the heap to avoid stack overflow.
+        auto split = std::make_unique<VideoCommon::GpuSplit>();
+        Access::Initialize(*split, f.system);
+        split->MacroWrite(engine, CbAddressHigh, 0);
+        split->MacroWrite(engine, CbAddressLow, 0xfffffffcu);
+        split->MacroWrite(engine, CbSize, 8);
+        split->MacroWrite(engine, CbOffset, 0);
+        split->MacroWrite(engine, CbData, 0x12345678);
+        split->MacroWrite(engine, CbData + 1, 0x87654321);
         u64 position{};
-        while (position < Access::End(split)) {
-            position = Access::Execute(split, position, Access::End(split));
+        while (position < Access::End(*split)) {
+            position = Access::Execute(*split, position, Access::End(*split));
         }
         u32 word{};
         std::memcpy(&word, backing + 0xffc, sizeof(word));

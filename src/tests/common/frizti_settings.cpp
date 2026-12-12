@@ -9,7 +9,7 @@ namespace Frizti = Settings::Frizti;
 
 namespace {
 // What another build may leave in the shared config.
-void SetOtherBuildValues(Settings::Values& values) {
+void SetOtherBuildValues(Settings::settings_values& values) {
     values.gpu_accuracy.SetValue(Settings::GpuAccuracy::High);
     values.dma_accuracy.SetValue(Settings::DmaAccuracy::Safe);
     values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
@@ -22,7 +22,7 @@ void SetOtherBuildValues(Settings::Values& values) {
     values.scaling_filter.SetValue(Settings::ScalingFilter::Fsr3);
 }
 
-void CheckFriztiValues(const Settings::Values& values) {
+void CheckFriztiValues(const Settings::settings_values& values) {
     CHECK(values.gpu_accuracy.GetValue() == Settings::GpuAccuracy::Low);
     CHECK(values.dma_accuracy.GetValue() == Settings::DmaAccuracy::Default);
     CHECK(values.gpu_fence_behavior.GetValue() == Settings::GpuFenceBehavior::Default);
@@ -37,7 +37,7 @@ void CheckFriztiValues(const Settings::Values& values) {
 } // namespace
 
 TEST_CASE("Frizti's values are the tuned settings' defaults", "[frizti_settings]") {
-    auto values = std::make_unique<Settings::Values>();
+    auto values = std::make_unique<Settings::settings_values>();
     CheckFriztiValues(*values);
     for (const auto* setting : Frizti::TunedSettings(*values)) {
         CHECK(setting->Switchable());
@@ -45,7 +45,7 @@ TEST_CASE("Frizti's values are the tuned settings' defaults", "[frizti_settings]
 }
 
 TEST_CASE("A new revision sets every tuned setting", "[frizti_settings]") {
-    auto values = std::make_unique<Settings::Values>();
+    auto values = std::make_unique<Settings::settings_values>();
     SetOtherBuildValues(*values);
     const auto tuned = Frizti::TunedSettings(*values);
     const auto changes = Frizti::ReconcileGlobal(tuned, {}, true);
@@ -55,7 +55,7 @@ TEST_CASE("A new revision sets every tuned setting", "[frizti_settings]") {
 }
 
 TEST_CASE("Between revisions only another build's changes are undone", "[frizti_settings]") {
-    auto values = std::make_unique<Settings::Values>();
+    auto values = std::make_unique<Settings::settings_values>();
     const auto tuned = Frizti::TunedSettings(*values);
     // The player chose High in Frizti, and Frizti wrote it.
     values->gpu_accuracy.SetValue(Settings::GpuAccuracy::High);
@@ -76,7 +76,7 @@ TEST_CASE("Between revisions only another build's changes are undone", "[frizti_
 }
 
 TEST_CASE("Ocarina's per-game overrides go back to global", "[frizti_settings]") {
-    auto values = std::make_unique<Settings::Values>();
+    auto values = std::make_unique<Settings::settings_values>();
     const auto tuned = Frizti::TunedSettings(*values);
     const auto override_value = [](auto& setting, auto value) {
         setting.SetGlobal(false);
@@ -112,7 +112,7 @@ TEST_CASE("Ocarina's per-game overrides go back to global", "[frizti_settings]")
 }
 
 TEST_CASE("Docked mode replaces the handheld controller", "[frizti_settings]") {
-    auto values = std::make_unique<Settings::Values>();
+    auto values = std::make_unique<Settings::settings_values>();
     values->players.GetValue(true)[0].controller_type = Settings::ControllerType::Handheld;
     CHECK(Frizti::FixDockedController(*values).size() == 1);
     CHECK(values->players.GetValue(true)[0].controller_type ==
@@ -148,7 +148,7 @@ TEST_CASE("The Frizti record round-trips", "[frizti_settings]") {
 }
 
 TEST_CASE("OoT's per-game settings move to the main ones", "[frizti_settings]") {
-    auto values = std::make_unique<Settings::Values>();
+    auto values = std::make_unique<Settings::settings_values>();
     std::vector<Settings::BasicSetting*> all;
     for (const auto& [category, list] : values->linkage.by_category) {
         all.insert(all.end(), list.begin(), list.end());

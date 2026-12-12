@@ -41,6 +41,14 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
     layers.clear();
     scaling_filter = filters.get_scaling_filter();
 
+    // An HDR composite is linear-light 16-bit float. The user's AA, post-processing and
+    // upscaling filters assume SDR colour and would crush the PQ-derived highlights, so HDR
+    // output always uses a plain bilinear window scale (same as the official HDR path).
+    if (swapchain_view_format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        window_adapt = MakeBilinear(device, swapchain_view_format);
+        return;
+    }
+
     switch (scaling_filter) {
     case Settings::ScalingFilter::NearestNeighbor:
         window_adapt = MakeNearestNeighbor(device, swapchain_view_format);
@@ -90,7 +98,8 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
                              std::span<const Tegra::FramebufferConfig> framebuffers,
                              const Layout::FramebufferLayout& layout,
                              size_t current_swapchain_image_count,
-                             VkFormat current_swapchain_view_format) {
+                             VkFormat current_swapchain_view_format,
+                             const HdrPresent& output) {
     bool resource_update_required = false;
     bool presentation_recreate_required = false;
 
@@ -139,7 +148,7 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
     // count apart, bracketed in recording order on the worker (one TLS load each while off).
     scheduler.Record([](vk::CommandBuffer) { vk::NotePresentPass(true); });
     window_adapt->Draw(device, memory_allocator, rasterizer, scheduler, image_index, layers,
-                       framebuffers, layout, frame);
+                       framebuffers, layout, frame, output);
     scheduler.Record([](vk::CommandBuffer) { vk::NotePresentPass(false); });
 
     if (++image_index >= image_count) {

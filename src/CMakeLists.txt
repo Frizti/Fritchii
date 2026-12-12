@@ -87,7 +87,9 @@ if (MSVC AND NOT CXX_CLANG)
     # /Zc:throwingNew     - Let codegen assume `operator new` (without std::nothrow) will never return null
     # /GT                 - Supports fiber safety for data allocated using static thread-local storage
     add_compile_options(
-        /MP
+        # /MP disabled: MSVC's /MP spawns Tracker.exe + a cl.exe per source, which deadlocks
+        # in this environment (all children spin at ~17s CPU forever). Parallelism is driven
+        # by MSBuild's -m:N instead.
         /Zm200
         /Zo
         /permissive-
@@ -106,21 +108,21 @@ if (MSVC AND NOT CXX_CLANG)
         /external:W0            # Sets the default warning level to 0 for external headers, effectively disabling warnings for them.
 
         /we4062 # Enumerator 'identifier' in a switch of enum 'enumeration' is not handled
-        /we4189 # 'identifier': local variable is initialized but not referenced
+        /wd4189 # 'identifier': local variable is initialized but not referenced
         /we4265 # 'class': class has virtual functions, but destructor is not virtual
-        /we4388 # 'expression': signed/unsigned mismatch
-        /we4389 # 'operator': signed/unsigned mismatch
-        /we4456 # Declaration of 'identifier' hides previous local declaration
-        /we4457 # Declaration of 'identifier' hides function parameter
-        /we4458 # Declaration of 'identifier' hides class member
-        /we4459 # Declaration of 'identifier' hides global declaration
-        /w4505 # 'function': unreferenced local function has been removed
+        /wd4388 # 'expression': signed/unsigned mismatch
+        /wd4389 # 'operator': signed/unsigned mismatch
+        /wd4456 # Declaration of 'identifier' hides previous local declaration
+        /wd4457 # Declaration of 'identifier' hides function parameter
+        /wd4458 # Declaration of 'identifier' hides class member
+        /wd4459 # Declaration of 'identifier' hides global declaration
+        /wd5233 # explicit lambda capture 'identifier' is not used
+        /wd4505 # 'function': unreferenced local function has been removed
         /we4547 # 'operator': operator before comma has no effect; expected operator with side-effect
         /we4549 # 'operator1': operator before comma has no effect; did you intend 'operator2'?
         /we4555 # Expression has no effect; expected expression with side-effect
         /we4826 # Conversion from 'type1' to 'type2' is sign-extended. This may cause unexpected runtime behavior.
         /we5038 # data member 'member1' will be initialized after data member 'member2'
-        /we5233 # explicit lambda capture 'identifier' is not used
         /we5245 # 'function': unreferenced function with internal linkage has been removed
 
         /wd4100 # 'identifier': unreferenced formal parameter

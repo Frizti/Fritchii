@@ -33,6 +33,7 @@
 #include "common/alignment.h"
 #include "common/div_ceil.h"
 #include "common/dkb_frame_trace.h"
+#include "common/display_hdr.h"
 #include "common/game_presets.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -2596,6 +2597,8 @@ private:
         std::optional<Nx2NativeObjects::VideoTrace> video_trace;
         Nx2ImageLayout layout{};
         u32 image_format{};
+        u32 image_word7{};
+        u32 preference_pitch_gobs{};
         {
             std::scoped_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(image_id);
@@ -2611,6 +2614,8 @@ private:
             parent_offset = memory->second.parent_offset + image->second.offset;
             layout = Nx2CalculateImageLayout(image->second.preference.data());
             image_format = image->second.preference[6];
+            image_word7 = image->second.preference[7];
+            preference_pitch_gobs = image->second.preference[5];
             if (Nx2VideoTraceEnabled()) {
                 video_trace = m_objects->last_video_write;
             }
@@ -2689,6 +2694,38 @@ private:
                      image_id, layout.width, layout.height, shown_size, crop_width, crop_height,
                      Settings::IsDockedMode());
         }
+        // When the guest was told HDR and picked the 10-bit RGB10A2 layout, its layer already
+        // holds PQ-encoded BT.2020 values. Tell the presenter so it does not encode them again.
+        const bool told_hdr = GuestHdrOutput().enabled;
+        const auto native_format = static_cast<Nx2NativeImageFormat>(image_format);
+        const bool known_format = native_format == Nx2NativeImageFormat::Rgba8 ||
+                                  native_format == Nx2NativeImageFormat::Rgb10A2;
+        // Same map the official HDR path uses. FP16 layers need a 16-bit float view in the
+        // texture cache, which this build does not have yet, so leave those on the SDR path
+        // and report them rather than sampling 16-bit pixels as 8-bit ones.
+        const Tegra::ColorSpace layer_color_space =
+            known_format ? Nx2NativeImageColorSpace(native_format, told_hdr)
+                         : Tegra::ColorSpace::RGB709;
+        const bool pq_layer = layer_color_space == Tegra::ColorSpace::RGB2020_PQ;
+        Common::NoteGuestLayer(pq_layer, image_format);
+        static std::atomic<u32> logged_format{0};
+        const u32 format_key = (image_format << 16) | (image_word7 & 0xFFFF) |
+                               (static_cast<u32>(told_hdr) << 31);
+        if (logged_format.exchange(format_key) != format_key) {
+            LOG_WARNING(Render_Vulkan,
+                        "Guest layer layout: format={} {}x{} pitch={} pref_gobs={} stride={} "
+                        "pitch/width={:.2f} word7={:#x} told_hdr={} color_space={} "
+                        "nits_per_unit={}",
+                        image_format, layout.width, layout.height, layout.pitch,
+                        preference_pitch_gobs, layout.pitch / 4,
+                        static_cast<double>(layout.pitch) / layout.width, image_word7, told_hdr,
+                        static_cast<u32>(layer_color_space), (image_word7 >> 8) & 0xFFFF);
+            if (!known_format) {
+                LOG_WARNING(Render_Vulkan,
+                            "Guest layer layout: format {} has no matching texture-cache view",
+                            image_format);
+            }
+        }
         std::vector<Tegra::FramebufferConfig> layers{Tegra::FramebufferConfig{
             .address = *device,
             .offset = 0,
@@ -2701,6 +2738,7 @@ private:
             .transform_flags = android::BufferTransformFlags::Unset,
             .crop_rect = {0, 0, static_cast<int>(crop_width), static_cast<int>(crop_height)},
             .blending = Tegra::BlendMode::Opaque,
+            .color_space = layer_color_space,
             .native_tiling = true,
         }};
         std::vector<Nvidia::NvFence> fences;
@@ -2808,10 +2846,32 @@ private:
         TipcReplyWords(ctx, {60, 0});
     }
 
-    // nn::vi2::QueryDisplayHdrPaperWhite(display name): u16 paper white in nits. The empty reply
-    // left it to the message buffer's leftovers; answer the BT.2408 reference white.
+    // What the guest is told about the display. EDEN_NX2_GUEST_HDR=0 restores the old SDR
+    // answer, so a title that misbehaves in its HDR path can be reverted without a rebuild.
+    // The guest only gets HDR while the host swapchain really presents HDR, so it never renders
+    // PQ into an SDR surface. Luminances follow the monitor when the settings are 0.
+    Common::HdrOutput GuestHdrOutput() const {
+        // Off by default: the guest's 10-bit layer path is not decoded correctly yet (colour
+        // noise). Set EDEN_NX2_GUEST_HDR=1 in nx2_switches.txt to experiment with native HDR.
+        static const bool enabled = [] {
+            const char* const value = std::getenv("EDEN_NX2_GUEST_HDR");
+            return value != nullptr && std::strtoul(value, nullptr, 10) != 0;
+        }();
+        if (!enabled) {
+            return Common::HdrOutput{false, 400, 203};
+        }
+        const auto& monitor = Common::DisplayHdrMonitor::Instance();
+        return Common::ResolveGuestHdrOutput(
+            monitor.Current(), Settings::values.hdr_mode.GetValue(),
+            Settings::values.hdr_peak_luminance.GetValue(),
+            Settings::values.hdr_reference_white.GetValue(), monitor.PresentingHdr());
+    }
+
+    // nn::vi2::QueryDisplayHdrPaperWhite(display name): u16 paper white in nits.
     void QueryDisplayHdrPaperWhite(HLERequestContext& ctx) {
-        TipcReplyWords(ctx, {203});
+        const auto output = GuestHdrOutput();
+        TipcReplyWords(ctx,
+                       {static_cast<u32>(output.reference_white != 0 ? output.reference_white : 203)});
     }
 
     // nn::vi2::QueryDisplayHdrStatus(display name): u64 HdrOutputFormat, u16. The sdk's
@@ -2823,7 +2883,11 @@ private:
     // nits. The sdk takes format 1 as SDR and 2 as HDR and fails the query on any other value.
     // Report SDR output with a typical SDR panel's peak.
     void QueryDisplayHdrStatus(HLERequestContext& ctx) {
-        TipcReplyWords(ctx, {1, 0, 400});
+        const auto output = GuestHdrOutput();
+        // u64 output format (1 = SDR, 2 = HDR), then u16 peak luminance in nits. The SDK fails
+        // the query on any other format. Keep the SDR reply's peak when HDR is off.
+        TipcReplyWords(ctx, {output.enabled ? 2u : 1u, 0u,
+                             static_cast<u32>(output.enabled ? output.peak_luminance : 400)});
     }
 
     // 212(u64 layer): u64 bits of the layer's buffer slots that are ready. The client polls it once
@@ -4776,6 +4840,15 @@ private:
         LOG_DEBUG(Service, "nx2:gsv 1510 kind={} {}x{} block={} pitch={:#x} format={} -> size={:#x} align={:#x}",
                   w[3], layout.width, layout.height, layout.block_height_log2, layout.pitch, w[8],
                   layout.size, layout.alignment);
+        static std::atomic<u32> logged_requirements{0};
+        const u32 requirements_key = (w[8] << 16) | (w[9] & 0xFFFF);
+        if (logged_requirements.exchange(requirements_key) != requirements_key) {
+            LOG_INFO(Service,
+                     "nx2:gsv 1510 requirements: format={} block_format_and_luminance={:#x} "
+                     "{}x{} pitch={:#x} -> size={:#x} alignment={:#x} (page-aligned={})",
+                     w[8], w[9], layout.width, layout.height, layout.pitch, layout.size,
+                     layout.alignment, layout.alignment == 0x1000);
+        }
         TipcReplyWords(ctx, {static_cast<u32>(layout.size), static_cast<u32>(layout.size >> 32),
                              static_cast<u32>(layout.alignment),
                              static_cast<u32>(layout.alignment >> 32)});

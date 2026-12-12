@@ -89,7 +89,7 @@ SWITCHABLE(ConfirmStop, true);
 #undef SWITCHABLE
 #endif
 
-Values values;
+settings_values values;
 
 namespace {
 std::atomic<u32> nvidia_dlss_runtime_options{};

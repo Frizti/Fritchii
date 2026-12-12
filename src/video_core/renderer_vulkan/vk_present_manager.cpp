@@ -9,14 +9,17 @@
 #include <cstdlib>
 #include <thread>
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/nx2_hitch.h"
 #include "common/nx2_timeline.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/frontend/emu_window.h"
+#include "video_core/framebuffer_config.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_perf.h"
+#include "video_core/renderer_vulkan/present/hdr_convert.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -141,6 +144,13 @@ PresentManager::PresentManager(const vk::Instance& instance_,
     , use_present_thread{Settings::values.async_presentation.GetValue()}
 {
     SetImageCount();
+
+    // Windows reports the monitor's HDR state and SDR white level through DXGI. Without Watch()
+    // the monitor's state is unknown and Auto mode / paper white fall back to fixed defaults.
+    const auto& window_info = render_window.GetWindowInfo();
+    if (window_info.type == Core::Frontend::WindowSystemType::Windows) {
+        Common::DisplayHdrMonitor::Instance().Watch(window_info.render_surface);
+    }
 
     auto& dld = device.GetLogical();
     cmdpool = dld.CreateCommandPool({
@@ -305,7 +315,12 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
         .pNext = nullptr,
         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = swapchain.GetImageFormat(),
+        // With an HDR swapchain the composited frame stays in the format the window-adapt pass
+        // renders to (8-bit for an SDR guest, 16-bit float for a PQ guest): the HDR conversion
+        // pass samples it and writes the encoded values into the swapchain.
+        .format = swapchain.GetColorSpace() != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+                      ? image_view_format
+                      : swapchain.GetImageFormat(),
         .extent =
             {
                 .width = width,
@@ -428,6 +443,18 @@ void PresentManager::PresentThread(std::stop_token token) {
                              stall_ms);
                     std::this_thread::sleep_for(std::chrono::milliseconds{stall_ms});
                 }
+            }
+            if (token.stop_requested()) {
+                // Shutdown can begin while this frame is being paced. The window/surface may
+                // already be going away, so do not rebuild or present to the swapchain now;
+                // the old crash was an HDR render pass on a just-replaced swapchain at exit.
+                DiscardFrame(frame);
+                {
+                    std::scoped_lock fl{free_mutex};
+                    free_queue.push_back(frame);
+                    free_cv.notify_one();
+                }
+                break;
             }
             CopyToSwapchain(frame);
             if (Common::Nx2Timeline::Active()) {
@@ -683,6 +710,100 @@ void PresentManager::DiscardFrame(Frame* frame) {
     });
 }
 
+void PresentManager::ReleaseHdrResources() {
+    hdr_framebuffers.clear();
+    hdr_image_views.clear();
+    hdr_pass.reset();
+    hdr_swapchain_generation = ~0ULL;
+    hdr_output_format = VK_FORMAT_UNDEFINED;
+    hdr_extent = {};
+}
+
+bool PresentManager::EnsureHdrResources() {
+    if (swapchain.GetColorSpace() == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        ReleaseHdrResources();
+        return false;
+    }
+
+    const VkSwapchainKHR handle = swapchain.Handle();
+    const u64 generation = swapchain.Generation();
+    const VkFormat format = swapchain.GetImageFormat();
+    const VkExtent2D extent = swapchain.GetExtent();
+    const size_t count = swapchain.GetImageCount();
+    if (hdr_pass && hdr_swapchain_generation == generation && hdr_output_format == format &&
+        hdr_extent.width == extent.width && hdr_extent.height == extent.height &&
+        hdr_image_views.size() == count) {
+        return true;
+    }
+    // Reuse of the same VkSwapchainKHR handle by the driver is exactly what used to leave the
+    // HDR framebuffers pointing at destroyed images; the generation key catches it.
+    LOG_INFO(Render_Vulkan, "HDR resources rebuilding: generation {}, handle {:#x}, {} images",
+             generation, reinterpret_cast<uintptr_t>(handle), count);
+
+    // Swapchain::Create() waits for the device before replacing an existing swapchain, so the
+    // old views and framebuffers are no longer in use here.
+    ReleaseHdrResources();
+    hdr_pass = std::make_unique<HdrConvertPass>(device, frames.size(), format);
+
+    auto& dld = device.GetLogical();
+    hdr_image_views.resize(count);
+    hdr_framebuffers.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        hdr_image_views[i] = dld.CreateImageView({
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .image = swapchain.GetImageIndex(i),
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .components =
+                {
+                    .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+                    .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+                    .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+                    .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+                },
+            .subresourceRange =
+                {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+        });
+        const VkImageView view{*hdr_image_views[i]};
+        hdr_framebuffers[i] = dld.CreateFramebuffer({
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .renderPass = hdr_pass->RenderPass(),
+            .attachmentCount = 1,
+            .pAttachments = &view,
+            .width = extent.width,
+            .height = extent.height,
+            .layers = 1,
+        });
+    }
+    hdr_swapchain_generation = generation;
+    hdr_output_format = format;
+    hdr_extent = extent;
+
+    const auto display = Common::DisplayHdrMonitor::Instance().Current();
+    const auto output = Common::ResolveHdrOutput(
+        display, Settings::values.hdr_mode.GetValue(),
+        Settings::values.hdr_peak_luminance.GetValue(),
+        Settings::values.hdr_reference_white.GetValue());
+    hdr_reference_white = static_cast<f32>(output.reference_white);
+    hdr_peak = static_cast<f32>(output.peak_luminance);
+    swapchain.SetHdrMetadata(output.peak_luminance, output.reference_white);
+    LOG_INFO(Render_Vulkan,
+             "HDR present: colour space {:#x}, {} nits white, {} nits peak, {} images",
+             static_cast<u32>(swapchain.GetColorSpace()), output.reference_white,
+             output.peak_luminance, count);
+    return true;
+}
+
 void PresentManager::CopyToSwapchain(Frame* frame) {
     bool requires_recreation = false;
 
@@ -741,99 +862,198 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     const VkImage image{swapchain.CurrentImage()};
     const VkExtent2D extent = swapchain.GetExtent();
-    const std::array pre_barriers{
-        VkImageMemoryBarrier{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = 0,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = VK_REMAINING_ARRAY_LAYERS,
-            },
-        },
-        VkImageMemoryBarrier{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = *frame->image,
-            .subresourceRange{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = VK_REMAINING_ARRAY_LAYERS,
-            },
-        },
-    };
-    const std::array post_barriers{
-        VkImageMemoryBarrier{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = VK_REMAINING_ARRAY_LAYERS,
-            },
-        },
-        VkImageMemoryBarrier{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = *frame->image,
-            .subresourceRange{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = VK_REMAINING_ARRAY_LAYERS,
-            },
-        },
-    };
+    const bool hdr_draw = EnsureHdrResources();
 
-    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT, {},
-                           {}, {}, pre_barriers);
-
-    if (blit_supported) {
-        cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
-                         VK_FILTER_LINEAR);
-    } else {
-        cmdbuf.CopyImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
+    // Once the guest renders PQ BT.2020 into its layers, the composited frame is already PQ:
+    // blit it straight into the HDR10 swapchain instead of encoding it a second time. The
+    // SDR->PQ pass stays for SDR guests, which is the whole point of the host HDR up-convert.
+    static std::atomic<u32> last_reported_format{0};
+    const u32 guest_format = Common::GuestLayerImageFormat();
+    if (guest_format != 0 && last_reported_format.exchange(guest_format) != guest_format) {
+        LOG_INFO(Render_Vulkan, "Guest layer preference format {} ({})", guest_format,
+                 guest_format == 4 ? "RGB10A2" : "RGBA8");
+    }
+    const bool guest_pq = Common::GuestLayerPq() &&
+                          swapchain.GetColorSpace() == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    static std::atomic<bool> last_passthrough{false};
+    if (last_passthrough.load(std::memory_order_relaxed) != guest_pq) {
+        last_passthrough.store(guest_pq, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "Guest PQ passthrough {}", guest_pq ? "on" : "off");
     }
 
-    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {},
-                           {}, {}, post_barriers);
+    constexpr VkImageSubresourceRange ColorRange{
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = VK_REMAINING_ARRAY_LAYERS,
+    };
+
+    if (hdr_draw) {
+        // The composited frame stays in GENERAL for the shader to sample (8-bit SDR or 16-bit
+        // float PQ). The conversion render pass takes the freshly acquired swapchain image from
+        // UNDEFINED and leaves it in GENERAL; only then is it moved to PRESENT_SRC_KHR.
+        const std::array pre_barriers{
+            VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = *frame->image,
+                .subresourceRange = ColorRange,
+            },
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, {}, {}, {}, pre_barriers);
+
+        const HdrPresent present{
+            .color_space = swapchain.GetColorSpace(),
+            .reference_white = hdr_reference_white,
+            .peak = hdr_peak,
+        };
+        // A PQ guest already wrote BT.2020 PQ values into the composited frame. Mark it so the
+        // shader decodes/re-encodes to the swapchain instead of applying the SDR->PQ curve
+        // twice. A plain blit into the packed A2B10G10R10 surface produces colour noise.
+        Tegra::FramebufferConfig source_framebuffer{};
+        if (guest_pq) {
+            // The layers were already decoded into linear-light scRGB by present/layer.cpp and
+            // blended into the 16-bit float composite (1.0 = 80 nits). Encode that composite to
+            // PQ exactly once here; a PQ->PQ identity would throw away the whole HDR range.
+            source_framebuffer.color_space = Tegra::ColorSpace::RGB709_Linear;
+            source_framebuffer.linear_unit_luminance = 80;
+        }
+        const HdrConvertParams params = MakeHdrConvertParams(source_framebuffer, present);
+        hdr_pass->RecordDirect(device, cmdbuf, frame->index, params, *frame->image_view,
+                               *hdr_framebuffers[swapchain.GetImageIndex()], extent);
+
+        const std::array post_barriers{
+            VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = ColorRange,
+            },
+            VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = *frame->image,
+                .subresourceRange = ColorRange,
+            },
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, {}, {}, {}, post_barriers);
+    } else {
+        const std::array pre_barriers{
+            VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = 0,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange{
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                },
+            },
+            VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = *frame->image,
+                .subresourceRange{
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                },
+            },
+        };
+        const std::array post_barriers{
+            VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange{
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                },
+            },
+            VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = *frame->image,
+                .subresourceRange{
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                },
+            },
+        };
+
+        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, {}, {}, {}, pre_barriers);
+
+        if (blit_supported) {
+            cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
+                             VK_FILTER_LINEAR);
+        } else {
+            cmdbuf.CopyImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             MakeImageCopy(frame->width, frame->height, extent.width,
+                                           extent.height));
+        }
+
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {}, {}, {}, post_barriers);
+    }
 
     cmdbuf.End();
 

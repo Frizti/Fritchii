@@ -39,6 +39,9 @@ struct Runtime {
     u64 CurrentTick() const {
         return tick;
     }
+    u64 StreamEpoch() const {
+        return tick;
+    }
     StreamUniformRef LastStreamUniformRef() const {
         return last;
     }

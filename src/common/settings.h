@@ -143,7 +143,7 @@ struct TouchFromButtonMap {
     std::vector<std::string> buttons;
 };
 
-struct Values {
+struct settings_values {
     Linkage linkage{};
 
     // Applet
@@ -392,7 +392,7 @@ struct Values {
                                                   true};
 
     SwitchableSetting<ScalingFilter> scaling_filter{linkage,
-                                                    ScalingFilter::Fsr,
+                                                    ScalingFilter::ScaleForce,
                                                     "scaling_filter",
                                                     Category::Renderer,
                                                     Specialization::Default,
@@ -1062,7 +1062,7 @@ struct Values {
 
 };
 
-extern Values values;
+extern settings_values values;
 
 struct NvidiaDlssRuntimeSettings {
     NvidiaDlssQuality quality;

@@ -66,3 +66,8 @@ vulkansdk*.exe
 
 # Build-time generated external sources
 externals/generated
+
+# Fritchii keeps the audio-out implementation in a directory literally named "out/".
+# The generic out/ rule above would drop these sources from the repository.
+!src/audio_core/out/
+!src/audio_core/out/**

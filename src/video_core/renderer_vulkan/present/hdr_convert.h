@@ -69,6 +69,14 @@ public:
                 const HdrConvertParams& params, VkImage input_image, VkImageView input_view,
                 VkImage output_image, VkFramebuffer framebuffer, VkExtent2D extent);
 
+    /// Same draw, recorded into a command buffer owned by the caller instead of the scheduler.
+    /// The caller is responsible for every image layout transition; the render pass expects the
+    /// output attachment in VK_IMAGE_LAYOUT_UNDEFINED and leaves it in VK_IMAGE_LAYOUT_GENERAL.
+    /// The input view must be in VK_IMAGE_LAYOUT_GENERAL when the draw executes.
+    void RecordDirect(const Device& device, vk::CommandBuffer cmdbuf, size_t image_index,
+                      const HdrConvertParams& params, VkImageView input_view,
+                      VkFramebuffer framebuffer, VkExtent2D extent);
+
 private:
     vk::ShaderModule m_vertex_shader{};
     vk::ShaderModule m_fragment_shader{};

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <map>
 #include <string_view>
 
@@ -18,7 +19,9 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QImage>
 #include <QImageReader>
+#include <QList>
 #include <QLocale>
 #include <QMainWindow>
 #include <QMenu>
@@ -26,11 +29,15 @@
 #include <QMessageBox>
 #include <QProcess>
 #include <QPalette>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QProxyStyle>
+#include <QRegularExpression>
 #include <QPushButton>
 #include <QUrl>
 #include <QScrollArea>
+#include <QStringList>
 #include <QStyleFactory>
 
 #include "common/fs/fs_paths.h"
@@ -105,14 +112,374 @@ public:
     }
 };
 
+// The bundled Qt is a static build without the QtSvg module, so QImageReader
+// has no "svg" image handler: every Icon()/Glyph() returned a null pixmap and
+// the whole Fritchii UI showed empty squares. The bundled line icons only use
+// a tiny SVG subset (<rect>, <circle>, <path> with M/L/H/V/C/S/A/Z), so draw
+// them ourselves with QPainter instead of depending on a plugin.
+namespace {
+
+constexpr qreal SvgPi = 3.14159265358979323846;
+
+QString SvgAttr(const QString& tag, const QString& name) {
+    const QRegularExpression re(QStringLiteral("\\b%1\\s*=\\s*\"([^\"]*)\"").arg(name));
+    const auto match = re.match(tag);
+    return match.hasMatch() ? match.captured(1) : QString();
+}
+
+qreal SvgNumber(const QString& value, qreal fallback) {
+    bool ok = false;
+    const qreal result = value.toDouble(&ok);
+    return ok ? result : fallback;
+}
+
+QColor SvgColor(const QString& value, const QColor& current) {
+    if (value.isEmpty() || value == QStringLiteral("none")) {
+        return {};
+    }
+    if (value == QStringLiteral("currentColor")) {
+        return current;
+    }
+    return QColor(value);
+}
+
+// Reads one floating point number; returns false when the next character is a
+// command letter (or the end of the data).
+bool SvgReadNumber(const QString& d, int& pos, qreal& out) {
+    while (pos < d.size() && (d.at(pos).isSpace() || d.at(pos) == QLatin1Char(','))) {
+        ++pos;
+    }
+    if (pos >= d.size()) {
+        return false;
+    }
+    const int start = pos;
+    if (d.at(pos) == QLatin1Char('+') || d.at(pos) == QLatin1Char('-')) {
+        ++pos;
+    }
+    while (pos < d.size() && d.at(pos).isDigit()) {
+        ++pos;
+    }
+    if (pos < d.size() && d.at(pos) == QLatin1Char('.')) {
+        ++pos;
+        while (pos < d.size() && d.at(pos).isDigit()) {
+            ++pos;
+        }
+    }
+    if (pos < d.size() && (d.at(pos) == QLatin1Char('e') || d.at(pos) == QLatin1Char('E'))) {
+        ++pos;
+        if (pos < d.size() &&
+            (d.at(pos) == QLatin1Char('+') || d.at(pos) == QLatin1Char('-'))) {
+            ++pos;
+        }
+        while (pos < d.size() && d.at(pos).isDigit()) {
+            ++pos;
+        }
+    }
+    if (pos == start) {
+        return false;
+    }
+    out = d.mid(start, pos - start).toDouble();
+    return true;
+}
+
+qreal SvgVectorAngle(qreal ux, qreal uy, qreal vx, qreal vy) {
+    const qreal len = std::sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
+    qreal angle = std::acos(qBound(-1.0, len > 0 ? (ux * vx + uy * vy) / len : 0.0, 1.0));
+    if (ux * vy - uy * vx < 0) {
+        angle = -angle;
+    }
+    return angle;
+}
+
+// SVG arc -> cubic bezier segments (F.6.5 of the SVG spec).
+void SvgArcTo(QPainterPath& path, qreal rx, qreal ry, qreal rotation, bool large_arc,
+              bool sweep, qreal x, qreal y, qreal& cur_x, qreal& cur_y) {
+    if (rx == 0 || ry == 0 || (cur_x == x && cur_y == y)) {
+        path.lineTo(x, y);
+        cur_x = x;
+        cur_y = y;
+        return;
+    }
+    rx = std::abs(rx);
+    ry = std::abs(ry);
+    const qreal phi = rotation * SvgPi / 180.0;
+    const qreal cp = std::cos(phi), sp = std::sin(phi);
+    const qreal dx2 = (cur_x - x) / 2.0, dy2 = (cur_y - y) / 2.0;
+    const qreal x1p = cp * dx2 + sp * dy2;
+    const qreal y1p = -sp * dx2 + cp * dy2;
+    const qreal lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lambda > 1) {
+        const qreal s = std::sqrt(lambda);
+        rx *= s;
+        ry *= s;
+    }
+    const qreal num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    const qreal den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    const qreal coef = (large_arc == sweep ? -1.0 : 1.0) *
+                       std::sqrt(qMax(0.0, den > 0 ? num / den : 0.0));
+    const qreal cxp = coef * (rx * y1p) / ry;
+    const qreal cyp = coef * (-ry * x1p) / rx;
+    const qreal cx = cp * cxp - sp * cyp + (cur_x + x) / 2.0;
+    const qreal cy = sp * cxp + cp * cyp + (cur_y + y) / 2.0;
+    const qreal ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
+    const qreal vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
+    const qreal theta1 = SvgVectorAngle(1, 0, ux, uy);
+    qreal dtheta = SvgVectorAngle(ux, uy, vx, vy);
+    if (!sweep && dtheta > 0) {
+        dtheta -= 2 * SvgPi;
+    } else if (sweep && dtheta < 0) {
+        dtheta += 2 * SvgPi;
+    }
+    const int segments = qMax(1, qCeil(std::abs(dtheta) / (SvgPi / 2)));
+    for (int i = 0; i < segments; ++i) {
+        const qreal t1 = theta1 + dtheta * i / segments;
+        const qreal t2 = theta1 + dtheta * (i + 1) / segments;
+        const qreal alpha = 4.0 / 3.0 * std::tan((t2 - t1) / 4.0);
+        const auto point = [&](qreal t) {
+            return QPointF(cx + rx * cp * std::cos(t) - ry * sp * std::sin(t),
+                           cy + rx * sp * std::cos(t) + ry * cp * std::sin(t));
+        };
+        const auto derivative = [&](qreal t) {
+            return QPointF(-rx * cp * std::sin(t) - ry * sp * std::cos(t),
+                           -rx * sp * std::sin(t) + ry * cp * std::cos(t));
+        };
+        path.cubicTo(point(t1) + derivative(t1) * alpha,
+                     point(t2) - derivative(t2) * alpha, point(t2));
+    }
+    cur_x = x;
+    cur_y = y;
+}
+
+QPainterPath SvgParsePath(const QString& d) {
+    QPainterPath path;
+    int pos = 0;
+    QChar command;
+    qreal x = 0, y = 0, sub_x = 0, sub_y = 0;
+    QPointF last_cubic_ctrl;
+    bool last_was_cubic = false;
+
+    while (pos < d.size()) {
+        while (pos < d.size() && (d.at(pos).isSpace() || d.at(pos) == QLatin1Char(','))) {
+            ++pos;
+        }
+        if (pos >= d.size()) {
+            break;
+        }
+        if (d.at(pos).isLetter()) {
+            command = d.at(pos);
+            ++pos;
+        }
+        if (command.isNull()) {
+            break;
+        }
+        const bool relative = command.isLower();
+        const QChar c = command.toUpper();
+        if (c == QLatin1Char('Z')) {
+            path.closeSubpath();
+            x = sub_x;
+            y = sub_y;
+            last_was_cubic = false;
+            command = QChar();
+            continue;
+        }
+        int count = 0;
+        switch (c.unicode()) {
+        case 'H':
+        case 'V':
+            count = 1;
+            break;
+        case 'M':
+        case 'L':
+        case 'T':
+            count = 2;
+            break;
+        case 'S':
+        case 'Q':
+            count = 4;
+            break;
+        case 'C':
+            count = 6;
+            break;
+        case 'A':
+            count = 7;
+            break;
+        default:
+            command = QChar();
+            continue;
+        }
+        qreal v[7] = {0, 0, 0, 0, 0, 0, 0};
+        bool complete = true;
+        for (int i = 0; i < count; ++i) {
+            if (!SvgReadNumber(d, pos, v[i])) {
+                complete = false;
+                break;
+            }
+        }
+        if (!complete) {
+            command = QChar();
+            continue;
+        }
+        const auto ax = [&](qreal value) { return relative ? x + value : value; };
+        const auto ay = [&](qreal value) { return relative ? y + value : value; };
+        switch (c.unicode()) {
+        case 'M': {
+            x = ax(v[0]);
+            y = ay(v[1]);
+            path.moveTo(x, y);
+            sub_x = x;
+            sub_y = y;
+            last_cubic_ctrl = QPointF(x, y);
+            last_was_cubic = false;
+            // Extra coordinate pairs after M are implicit line-tos.
+            command = relative ? QChar(u'l') : QChar(u'L');
+            break;
+        }
+        case 'L':
+        case 'T': {
+            x = ax(v[0]);
+            y = ay(v[1]);
+            if (c == QLatin1Char('T')) {
+                path.quadTo(last_cubic_ctrl, QPointF(x, y));
+            } else {
+                path.lineTo(x, y);
+            }
+            last_cubic_ctrl = QPointF(x, y);
+            last_was_cubic = false;
+            break;
+        }
+        case 'H':
+            x = ax(v[0]);
+            path.lineTo(x, y);
+            last_cubic_ctrl = QPointF(x, y);
+            last_was_cubic = false;
+            break;
+        case 'V':
+            y = ay(v[0]);
+            path.lineTo(x, y);
+            last_cubic_ctrl = QPointF(x, y);
+            last_was_cubic = false;
+            break;
+        case 'C': {
+            const QPointF c1(ax(v[0]), ay(v[1]));
+            const QPointF c2(ax(v[2]), ay(v[3]));
+            x = ax(v[4]);
+            y = ay(v[5]);
+            path.cubicTo(c1, c2, QPointF(x, y));
+            last_cubic_ctrl = c2;
+            last_was_cubic = true;
+            break;
+        }
+        case 'S': {
+            const QPointF c1 = last_was_cubic ? 2.0 * QPointF(x, y) - last_cubic_ctrl
+                                             : QPointF(x, y);
+            const QPointF c2(ax(v[0]), ay(v[1]));
+            x = ax(v[2]);
+            y = ay(v[3]);
+            path.cubicTo(c1, c2, QPointF(x, y));
+            last_cubic_ctrl = c2;
+            last_was_cubic = true;
+            break;
+        }
+        case 'Q': {
+            const QPointF ctrl(ax(v[0]), ay(v[1]));
+            x = ax(v[2]);
+            y = ay(v[3]);
+            path.quadTo(ctrl, QPointF(x, y));
+            last_cubic_ctrl = ctrl;
+            last_was_cubic = false;
+            break;
+        }
+        case 'A':
+            SvgArcTo(path, v[0], v[1], v[2], v[3] != 0, v[4] != 0, ax(v[5]), ay(v[6]), x, y);
+            last_cubic_ctrl = QPointF(x, y);
+            last_was_cubic = false;
+            break;
+        }
+    }
+    return path;
+}
+
+} // namespace
+
 QPixmap RenderSvg(QByteArray svg, const QColor& color, int px) {
     svg.replace("currentColor", color.name().toLatin1());
-    QBuffer buffer(&svg);
-    buffer.open(QIODevice::ReadOnly);
-    QImageReader reader(&buffer, "svg");
+    const QString xml = QString::fromUtf8(svg);
     const qreal ratio = qApp->devicePixelRatio();
-    reader.setScaledSize(QSize(px, px) * ratio);
-    QPixmap pixmap = QPixmap::fromImage(reader.read());
+    const int size = qMax(1, qRound(qreal(px) * ratio));
+
+    QImage image(size, size, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+
+    const QRegularExpression root_re(QStringLiteral("<svg\\b([^>]*)>"));
+    const QString root = root_re.match(xml).captured(1);
+    const QString view_box = SvgAttr(root, QStringLiteral("viewBox"));
+    qreal vb_x = 0, vb_y = 0, vb_w = 24, vb_h = 24;
+    if (!view_box.isEmpty()) {
+        const QStringList parts = view_box.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (parts.size() == 4) {
+            vb_x = parts[0].toDouble();
+            vb_y = parts[1].toDouble();
+            vb_w = parts[2].toDouble();
+            vb_h = parts[3].toDouble();
+        }
+    }
+    if (vb_w <= 0 || vb_h <= 0) {
+        vb_w = vb_h = 24;
+    }
+    const qreal stroke_width = SvgNumber(SvgAttr(root, QStringLiteral("stroke-width")), 1.8);
+    const QColor root_stroke = SvgColor(SvgAttr(root, QStringLiteral("stroke")), color);
+    const QColor root_fill = SvgColor(SvgAttr(root, QStringLiteral("fill")), color);
+
+    struct Shape {
+        QPainterPath path;
+        QColor fill;
+        QColor stroke;
+    };
+    QList<Shape> shapes;
+    const QRegularExpression element_re(QStringLiteral("<(rect|circle|path)\\b([^>]*)/?>"));
+    auto it = element_re.globalMatch(xml);
+    while (it.hasNext()) {
+        const auto match = it.next();
+        const QString tag = match.captured(2);
+        QPainterPath shape_path;
+        if (match.captured(1) == QLatin1String("rect")) {
+            const qreal x = SvgNumber(SvgAttr(tag, QStringLiteral("x")), 0);
+            const qreal y = SvgNumber(SvgAttr(tag, QStringLiteral("y")), 0);
+            const qreal w = SvgNumber(SvgAttr(tag, QStringLiteral("width")), 0);
+            const qreal h = SvgNumber(SvgAttr(tag, QStringLiteral("height")), 0);
+            const qreal rx = SvgNumber(SvgAttr(tag, QStringLiteral("rx")), 0);
+            shape_path.addRoundedRect(QRectF(x, y, w, h), rx, rx);
+        } else if (match.captured(1) == QLatin1String("circle")) {
+            const qreal cx = SvgNumber(SvgAttr(tag, QStringLiteral("cx")), 0);
+            const qreal cy = SvgNumber(SvgAttr(tag, QStringLiteral("cy")), 0);
+            const qreal r = SvgNumber(SvgAttr(tag, QStringLiteral("r")), 0);
+            shape_path.addEllipse(QRectF(cx - r, cy - r, 2 * r, 2 * r));
+        } else {
+            shape_path = SvgParsePath(SvgAttr(tag, QStringLiteral("d")));
+        }
+        const QString fill_attr = SvgAttr(tag, QStringLiteral("fill"));
+        const QString stroke_attr = SvgAttr(tag, QStringLiteral("stroke"));
+        shapes.append({shape_path,
+                       fill_attr.isEmpty() ? root_fill : SvgColor(fill_attr, color),
+                       stroke_attr.isEmpty() ? root_stroke : SvgColor(stroke_attr, color)});
+    }
+
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.scale(size / vb_w, size / vb_h);
+    painter.translate(-vb_x, -vb_y);
+    for (const Shape& shape : shapes) {
+        if (shape.fill.isValid()) {
+            painter.fillPath(shape.path, shape.fill);
+        }
+        if (shape.stroke.isValid()) {
+            QPen pen(shape.stroke, stroke_width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            painter.strokePath(shape.path, pen);
+        }
+    }
+    painter.end();
+
+    QPixmap pixmap = QPixmap::fromImage(image);
     pixmap.setDevicePixelRatio(ratio);
     return pixmap;
 }

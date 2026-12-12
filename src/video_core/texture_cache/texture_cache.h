@@ -4939,10 +4939,24 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
             return PixelFormat::R5G6B5_UNORM;
         case Service::android::PixelFormat::Bgra8888:
             return PixelFormat::B8G8R8A8_UNORM;
+        case Service::android::PixelFormat::Rgba1010102:
+            // HDR10 layers pack PQ-encoded BT.2020 into A2B10G10R10. Viewing them as
+            // A8B8G8R8_UNORM splits the 10-bit fields across 8-bit channels, which shows up as
+            // coloured noise in dark areas of the picture.
+            return PixelFormat::A2B10G10R10_UNORM;
         default:
             return PixelFormat::A8B8G8R8_UNORM;
         }
     }();
+    {
+        static std::atomic<u32> last_format{~0U};
+        const u32 key = (static_cast<u32>(config.pixel_format) << 16) |
+                        static_cast<u32>(view_format);
+        if (last_format.exchange(key) != key) {
+            LOG_INFO(HW_GPU, "Framebuffer view: preference format {}, view {}",
+                     static_cast<u32>(config.pixel_format), view_format);
+        }
+    }
 
     const auto& image_map_ids = it->second;
     boost::container::small_vector<ImageId, 4> valid_image_ids;
@@ -4975,6 +4989,14 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
             info.w_source = static_cast<u8>(SwizzleSource::OneFloat);
         }
         NotePresented(image_id);
+        static std::atomic<u32> last_source{~0U};
+        const u32 key = (static_cast<u32>(config.pixel_format) << 16) |
+                        static_cast<u32>(slot_images[image_id].info.format);
+        if (last_source.exchange(key) != key) {
+            LOG_INFO(HW_GPU, "Framebuffer source: accelerated, preference format {}, image {}, view {}",
+                     static_cast<u32>(config.pixel_format), slot_images[image_id].info.format,
+                     view_format);
+        }
         return std::make_pair(&slot_image_views[FindOrEmplaceImageView(image_id, info)],
                               slot_images[image_id].IsRescaled());
     };
@@ -4990,6 +5012,12 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
         return GetImageViewForFramebuffer(*most_recent);
     }
 
+    static std::atomic<u32> last_fallback{~0U};
+    const u32 key = static_cast<u32>(config.pixel_format);
+    if (last_fallback.exchange(key) != key) {
+        LOG_INFO(HW_GPU, "Framebuffer source: CPU upload fallback, preference format {}",
+                 static_cast<u32>(config.pixel_format));
+    }
     return {};
 }
 

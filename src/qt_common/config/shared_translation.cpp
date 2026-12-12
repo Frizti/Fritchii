@@ -142,6 +142,22 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, vulkan_device, tr("Device:"),
            tr("This setting selects the GPU to use (Vulkan only)."));
     INSERT(Settings, vulkan_device_name, QString(), QString());
+    INSERT(Settings, hdr_mode, tr("HDR Mode:"),
+           tr("Chooses whether the game is told to render in HDR.\n"
+              "Off always renders SDR. On uses HDR whenever the display offers an HDR format. "
+              "Auto follows the monitor's HDR state where the host can tell (Windows).\n"
+              "Vulkan only; takes effect when a game starts."));
+    INSERT(Settings, hdr_swapchain, tr("HDR Swapchain:"),
+           tr("The surface format used for HDR output.\n"
+              "HDR10 is 10-bit PQ BT.2020. scRGB is 16-bit float linear BT.709, for displays "
+              "or drivers that band with 10-bit (reported on NVIDIA in fullscreen)."));
+    INSERT(Settings, hdr_reference_white, tr("HDR Reference White:"),
+           tr("The luminance the game maps to paper white. 0 uses the display's reported value."));
+    INSERT(Settings, hdr_peak_luminance, tr("HDR Peak Luminance:"),
+           tr("The peak luminance reported to the game. 0 uses the display's reported value."));
+    // Internal bookkeeping: never shown as a settings row.
+    INSERT(Settings, oot_fps_asked, QString(), QString());
+    INSERT(Settings, frizti_settings_revision, QString(), QString());
     INSERT(Settings, resolution_setup, tr("Resolution:"),
            tr("Forces to render at a different resolution.\n"
               "Higher resolutions require more VRAM and bandwidth.\n"
@@ -520,6 +536,13 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
           PAIR(RendererBackend, OpenGL_SPIRV, tr("OpenGL SPIR-V (Experimental, AMD/Mesa Only)")),
 #endif
           PAIR(RendererBackend, Null, tr("Null"))}});
+    translations->insert({Settings::EnumMetadata<Settings::HdrMode>::Index(),
+                          {PAIR(HdrMode, Off, tr("Off (SDR only)")),
+                           PAIR(HdrMode, On, tr("On (always HDR when available)")),
+                           PAIR(HdrMode, Auto, tr("Auto (follow the display)"))}});
+    translations->insert({Settings::EnumMetadata<Settings::HdrSwapchain>::Index(),
+                          {PAIR(HdrSwapchain, Hdr10, tr("HDR10 (10-bit PQ BT.2020)")),
+                           PAIR(HdrSwapchain, Scrgb, tr("scRGB (16-bit float linear)"))}});
     translations->insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {
                               PAIR(GpuAccuracy, Low, tr("Fast")),
