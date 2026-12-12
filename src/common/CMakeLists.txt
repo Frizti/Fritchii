@@ -43,6 +43,8 @@ add_library(
     demangle.h
     device_power_state.cpp
     device_power_state.h
+    display_hdr.cpp
+    display_hdr.h
     div_ceil.h
     dkb_cpu_trace.cpp
     dkb_cpu_trace.h

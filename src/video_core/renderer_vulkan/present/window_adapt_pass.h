@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/math_util.h"
+#include "video_core/renderer_vulkan/present/hdr_convert.h"
 #include "video_core/renderer_vulkan/present/present_push_constants.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -38,7 +39,8 @@ public:
     void Draw(const Device& device, MemoryAllocator& memory_allocator, RasterizerVulkan& rasterizer,
               Scheduler& scheduler, size_t image_index, std::list<Layer>& layers,
               std::span<const Tegra::FramebufferConfig> configs,
-              const Layout::FramebufferLayout& layout, Frame* dst);
+              const Layout::FramebufferLayout& layout, Frame* dst,
+              const HdrPresent& output = {});
 
     VkDescriptorSetLayout GetDescriptorSetLayout();
     VkRenderPass GetRenderPass();

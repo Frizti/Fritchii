@@ -13,6 +13,7 @@
 
 #include <fmt/ranges.h>
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include <ranges>
 #include "common/scope_exit.h"
@@ -23,6 +24,7 @@
 #include "video_core/gpu.h"
 #include "video_core/present.h"
 #include "video_core/render_trace.h"
+#include "video_core/renderer_vulkan/present/hdr_convert.h"
 #include "video_core/renderer_vulkan/present/util.h"
 #ifdef HAS_RESHADE
 #include "video_core/post_processing/fx_chain.h"
@@ -255,10 +257,30 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                                 : std::chrono::steady_clock::time_point{};
 
     scheduler.RequestOutsideRenderPassOperationContext();
+    // An 8-bit composite frame throws away most of a 10-bit PQ signal before the HDR10 encode.
+    // The window-adapt pass and the intermediate AA/scaling passes are already R16G16B16A16_SFLOAT,
+    // so a 16-bit float composite frame keeps the guest's values intact end to end.
+    const VkFormat composite_format =
+        swapchain.GetColorSpace() != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && Common::GuestLayerPq()
+            ? VK_FORMAT_R16G16B16A16_SFLOAT
+            : swapchain.GetImageViewFormat();
+    // The HDR composite is linear-light scRGB (1.0 = 80 nits), not PQ: tell each layer the
+    // frame's encoding so a PQ guest layer is decoded to nits before blending, and SDR-only
+    // filters are bypassed. The HDR pass encodes the finished composite to PQ for the swapchain.
+    HdrPresent hdr_output{};
+    if (composite_format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        const auto told = Common::ResolveHdrOutput(
+            Common::DisplayHdrMonitor::Instance().Current(), Settings::HdrMode::On,
+            Settings::values.hdr_peak_luminance.GetValue(),
+            Settings::values.hdr_reference_white.GetValue());
+        hdr_output = {VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT,
+                      static_cast<f32>(told.reference_white),
+                      static_cast<f32>(told.peak_luminance)};
+    }
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
                                render_window.GetFramebufferLayout(),
                                present_manager.SwapchainImageCount(),
-                               swapchain.GetImageViewFormat());
+                               composite_format, hdr_output);
 
     if (trace) {
         scheduler.MarkFrameEnd(++trace_frame);

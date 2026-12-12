@@ -90,7 +90,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
                           VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                           VkSampler sampler, size_t image_index,
                           const Tegra::FramebufferConfig& framebuffer,
-                          const Layout::FramebufferLayout& layout) {
+                          const Layout::FramebufferLayout& layout, const HdrPresent& output) {
     const auto texture_info = rasterizer.AccelerateDisplay(
         framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride);
     const u32 texture_width = texture_info ? texture_info->width : framebuffer.width;
@@ -98,6 +98,9 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     const u32 scaled_width = texture_info ? texture_info->scaled_width : texture_width;
     const u32 scaled_height = texture_info ? texture_info->scaled_height : texture_height;
     const bool use_accelerated = texture_info.has_value();
+    // An HDR frame is composited in linear light (scRGB). PQ values must not be treated as
+    // ordinary colour by anti-aliasing, post-processing or upscaling passes.
+    const bool hdr_output = output.IsHdr();
     const bool is_applet =
         (framebuffer.layer_stack_mask & Service::Nvnflinger::LayerStackBit(
                                             Service::Nvnflinger::LayerStackId::Recording)) == 0;
@@ -116,9 +119,11 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     }
 
     RefreshResources(device, framebuffer);
-    SetAntiAliasPass(device);
+    if (!hdr_output) {
+        SetAntiAliasPass(device);
+    }
 #ifdef HAS_RESHADE
-    SetPostProcessPass(device, is_applet);
+    SetPostProcessPass(device, is_applet || hdr_output);
 #endif
 
     // Finish any pending renderpass
@@ -136,10 +141,26 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     VkImageView source_image_view =
         texture_info ? texture_info->image_view : *raw_image_views[image_index];
 
+    // Convert the layer from its own encoding (a PQ BT.2020 guest layer, for instance) into
+    // the frame's encoding before blending, so highlights survive the whole composite.
+    const HdrConvertParams convert = MakeHdrConvertParams(framebuffer, output);
+    if (NeedsHdrConvert(convert)) {
+        if (!hdr_convert || hdr_convert->Extent().width != scaled_width ||
+            hdr_convert->Extent().height != scaled_height) {
+            for (const u64 tick : resource_ticks) {
+                scheduler.Wait(tick);
+            }
+            hdr_convert.emplace(device, memory_allocator, image_count,
+                                VkExtent2D{scaled_width, scaled_height});
+        }
+        hdr_convert->Draw(device, scheduler, image_index, convert, &source_image,
+                          &source_image_view);
+    }
+
     const bool already_upscaled = texture_info && texture_info->already_upscaled;
     // FXAA or SMAA on top of NVIDIA DLSS's image only blurs it.
     const bool anti_aliased = already_upscaled || (texture_info && texture_info->anti_aliased);
-    if (!anti_aliased) {
+    if (!anti_aliased && !hdr_output) {
         if (auto* fxaa = std::get_if<FXAA>(&anti_alias)) {
             fxaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
         } else if (auto* smaa = std::get_if<SMAA>(&anti_alias)) {
@@ -148,7 +169,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     }
 
 #ifdef HAS_RESHADE
-    if (!already_upscaled && post_process.has_value()) {
+    if (!already_upscaled && !hdr_output && post_process.has_value()) {
         post_process->Draw(device, scheduler, image_index, &source_image, &source_image_view);
     }
 #endif
@@ -159,7 +180,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         .height = scaled_height,
     };
 
-    if (!already_upscaled) {
+    if (!already_upscaled && !hdr_output) {
         if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
             source_image_view = fsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};

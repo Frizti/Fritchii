@@ -26,7 +26,7 @@ std::string_view Trim(std::string_view text) {
 }
 } // namespace
 
-std::vector<BasicSetting*> TunedSettings(Values& values) {
+std::vector<BasicSetting*> TunedSettings(settings_values& values) {
     // One line per setting; bump Revision when this list or a default here changes.
     return {
         &values.gpu_accuracy,             // Low
@@ -170,7 +170,7 @@ std::vector<Moved> FoldPerGame(std::span<BasicSetting* const> settings) {
     return moved;
 }
 
-std::vector<Change> FoldPerGamePlayers(Values& values) {
+std::vector<Change> FoldPerGamePlayers(settings_values& values) {
     std::vector<Change> changes;
     const bool was_global = values.players.UsingGlobal();
     values.players.SetGlobal(false);
@@ -193,7 +193,7 @@ std::vector<Change> FoldPerGamePlayers(Values& values) {
     return changes;
 }
 
-std::vector<Change> FixDockedController(Values& values) {
+std::vector<Change> FixDockedController(settings_values& values) {
     auto& player = values.players.GetValue(true)[0];
     if (values.use_docked_mode.GetValue(true) != ConsoleMode::Docked ||
         player.controller_type != ControllerType::Handheld) {

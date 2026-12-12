@@ -97,6 +97,14 @@ std::vector<u32> Bindings(const std::vector<u32>& code) {
     return bindings;
 }
 
+bool HasBuiltIn(const std::vector<u32>& code, spv::BuiltIn builtin) {
+    return std::ranges::any_of(Instructions(code), [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpDecorate &&
+               inst.operands[1] == static_cast<u32>(spv::Decoration::BuiltIn) &&
+               inst.operands[2] == static_cast<u32>(builtin);
+    });
+}
+
 // EDEN_MESH_FALLBACK_TEST_OUTPUT=<dir>: write the modules for spirv-val.
 void Dump(const std::vector<u32>& code, std::string_view name) {
     const char* const directory{std::getenv("EDEN_MESH_FALLBACK_TEST_OUTPUT")};

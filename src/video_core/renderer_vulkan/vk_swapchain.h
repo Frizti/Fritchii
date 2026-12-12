@@ -48,13 +48,28 @@ public:
         return *swapchain;
     }
 
+    /// Bumped after every successful (re)creation. A driver is free to hand out the same
+    /// VkSwapchainKHR handle again right after a destroy, so resources cached per swapchain
+    /// image (views, framebuffers) must key on this rather than on Handle().
+    u64 Generation() const {
+        return generation;
+    }
+
     VkPresentModeKHR PresentMode() const {
         return present_mode;
     }
 
+    /// Returns the SDR image format kept alongside an HDR swapchain.
+    VkFormat GetSdrImageFormat() const {
+        return sdr_image_format;
+    }
+
+    /// Publishes HDR10 mastering metadata for the current swapchain (no-op on SDR).
+    void SetHdrMetadata(u16 peak_luminance, u16 reference_white) const;
+
     /// Returns true when the swapchain needs to be recreated.
     bool NeedsRecreation() const {
-        return !swapchain || IsSubOptimal() || NeedsPresentModeUpdate();
+        return !swapchain || IsSubOptimal() || NeedsPresentModeUpdate() || HdrSettingsChanged();
     }
 
     bool IsCreated() const {
@@ -103,6 +118,10 @@ public:
         return surface_format.format;
     }
 
+    VkColorSpaceKHR GetColorSpace() const {
+        return surface_format.colorSpace;
+    }
+
     VkSemaphore CurrentPresentSemaphore() const {
         return *present_semaphores[frame_index];
     }
@@ -131,6 +150,8 @@ private:
     void Destroy();
 
     bool NeedsPresentModeUpdate() const;
+    /// The HDR settings are only read at swapchain creation; a live change needs a new one.
+    bool HdrSettingsChanged() const;
 
     VkSurfaceKHR_T* surface;
 
@@ -153,9 +174,13 @@ private:
     u64 next_present_id{};
 
     VkFormat image_view_format{};
+    VkFormat sdr_image_format{};
     VkExtent2D extent{};
     VkPresentModeKHR present_mode{};
     VkSurfaceFormatKHR surface_format{};
+    u32 hdr_mode_at_creation{};
+    u32 hdr_swapchain_at_creation{};
+    u64 generation{};
     bool has_imm{false};
     bool has_mailbox{false};
     bool has_fifo_relaxed{false};

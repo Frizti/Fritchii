@@ -257,6 +257,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkResetQueryPool);
     X(vkSetDebugUtilsObjectNameEXT);
     X(vkSetDebugUtilsObjectTagEXT);
+    X(vkSetHdrMetadataEXT);
     X(vkUnmapMemory);
     X(vkUpdateDescriptorSetWithTemplate);
     X(vkUpdateDescriptorSets);
@@ -1270,6 +1271,13 @@ SwapchainKHR Device::CreateSwapchainKHR(const VkSwapchainCreateInfoKHR& ci) cons
     VkSwapchainKHR object;
     Check(dld->vkCreateSwapchainKHR(handle, &ci, nullptr, &object));
     return SwapchainKHR(object, handle, *dld);
+}
+
+void Device::SetHdrMetadataEXT(VkSwapchainKHR swapchain, const VkHdrMetadataEXT& metadata) const {
+    if (dld->vkSetHdrMetadataEXT == nullptr) {
+        return;
+    }
+    dld->vkSetHdrMetadataEXT(handle, 1, &swapchain, &metadata);
 }
 
 DeviceMemory Device::TryAllocateMemory(const VkMemoryAllocateInfo& ai) const noexcept {

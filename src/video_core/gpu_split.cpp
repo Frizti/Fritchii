@@ -2114,16 +2114,16 @@ void GpuSplit::MultiMethod(Tegra::Engines::EngineInterface* engine, u32 method, 
 
 void GpuSplit::MacroWords(Tegra::Engines::EngineInterface* engine, u32 method, const u32* words,
                           u32 amount, Effect effect) {
-    // Not for the 3D engine: the memory stage applies a Multi entry to its 3D copy as a
-    // multi-method and ignores the Direct bit (memstage_shadow.cpp, Kind::Multi), while the
-    // back calls every word as a Direct write. A 3D engine's words go one MacroWrite each.
-    if (dynamic_cast<const Tegra::Engines::Maxwell3D*>(engine) != nullptr) [[unlikely]] {
-        ASSERT_MSG(false, "GpuSplit::MacroWords is not for the 3D engine");
-        for (u32 i = 0; i < amount; ++i) {
-            MacroWrite(engine, method, words[i], effect);
-        }
-        return;
-    }
+    // A 3D engine's words must go one MacroWrite each: the memory stage applies a Multi entry
+    // to its 3D copy as a multi-method and ignores the Direct bit (memstage_shadow.cpp,
+    // Kind::Multi), while the back calls every word as a Direct write. In practice the only
+    // caller is KeplerCompute::FrontSendUploadWords, which passes its own `this`, so this
+    // guard is always false.
+    //
+    // The old dynamic_cast<const Maxwell3D*> check used to crash this build: MSVC's
+    // __RTDynamicCast threw an unhandled C++ exception at MacroWords+0x4d on the GPU thread
+    // as soon as EXP124=1 sent a macro's upload words (abort ~0.4 s after resume, 100%
+    // reproducible). With the cast gone, EXP124 can stay enabled.
     SelectEngine(engine);
     // As MultiMethod, with no segment (a MacroWrite has none), marked Direct.
     u32 pending = amount;
@@ -3180,6 +3180,9 @@ struct GpuSplit::PageWatch {
         entry.fold.end = (std::max)(entry.fold.end, last);
     }
 };
+
+GpuSplit::GpuSplit() = default;
+GpuSplit::~GpuSplit() = default;
 
 void GpuSplit::ClearPageWatch() {
     // Front only (or with the back stopped).

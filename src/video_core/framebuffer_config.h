@@ -23,6 +23,14 @@ enum class BlendMode {
     Coverage,
 };
 
+/// Colour encoding reported for a presentation layer. Mirrors the values used by
+/// vulkan_hdr_convert.frag (see Vulkan::HdrEncoding).
+enum class ColorSpace {
+    RGB709,
+    RGB709_Linear,
+    RGB2020_PQ,
+};
+
 /**
  * Struct describing framebuffer configuration
  */
@@ -36,6 +44,8 @@ struct FramebufferConfig {
     Service::android::BufferTransformFlags transform_flags{};
     Common::Rectangle<int> crop_rect{};
     BlendMode blending{};
+    ColorSpace color_space{ColorSpace::RGB709};
+    u32 linear_unit_luminance{};
     bool native_tiling{};
     u32 layer_stack_mask{Service::Nvnflinger::DefaultLayerStackMask};
 };

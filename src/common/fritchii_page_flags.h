@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <memory>
 
 #include "common/common_types.h"
 
@@ -120,12 +121,16 @@ public:
     static constexpr u64 AddressBits = 36;
     static constexpr u64 PageBits = 12;
 
+    static constexpr u64 NumWords = (u64{1} << (AddressBits - PageBits)) / 64;
+
     /// `feeds_price_`: its marks also raise the price counters' generations (above).
     /// `bumps_store_memo_`: a guest store's path marks it (Core::Memory's WriteToRasterizer), so
     /// Take raises g_store_memo_epoch before it clears a set bit.
-    constexpr explicit DevicePageFlags(bool feeds_price_ = false,
-                                       bool bumps_store_memo_ = false) noexcept
-        : feeds_price{feeds_price_}, bumps_store_memo{bumps_store_memo_} {}
+    /// The word array is heap-allocated: a 2 MiB inline std::array in this header made MSVC run
+    /// out of heap (C1060) in every translation unit that includes it.
+    DevicePageFlags(bool feeds_price_ = false, bool bumps_store_memo_ = false)
+        : words{std::make_unique<std::atomic<u64>[]>(NumWords)}, feeds_price{feeds_price_},
+          bumps_store_memo{bumps_store_memo_} {}
 
     void Mark(u64 address, u64 size) noexcept {
         if (feeds_price && g_price_gens_on.load(std::memory_order_relaxed)) [[unlikely]] {
@@ -190,7 +195,7 @@ public:
     }
 
 private:
-    std::array<std::atomic<u64>, (u64{1} << (AddressBits - PageBits)) / 64> words{};
+    std::unique_ptr<std::atomic<u64>[]> words;
     bool feeds_price{};
     bool bumps_store_memo{};
 };
@@ -198,16 +203,18 @@ private:
 /// Pages guest CPU writes went to through the dirty memory managers: the buffer cache sees them
 /// only at the next InvalidateGPUCache. Set before the store (Core::Memory's
 /// HandleRasterizerWrite) and again after it (UniformKeepPages::AfterGuestStore).
-inline DevicePageFlags g_collected_write_pages{true, true};
+// Defined in fritchii_price.cpp: MSVC runs out of heap instantiating this large inline object
+// in every translation unit that includes the header.
+extern DevicePageFlags g_collected_write_pages;
 /// Pages whose guest memory the buffer cache saw change (WriteMemory, uploads in place,
 /// downloads), and every emulator write the write ring hears of, after its bytes landed
 /// (WriteRing::Note, MemoryManager::Write).
-inline DevicePageFlags g_buffer_write_pages{true};
+extern DevicePageFlags g_buffer_write_pages;
 /// EDEN_NX2_TEX_BANK_GEN: pages written by anyone the GPU side hears of: guest CPU writes that
 /// trapped (Memory::HandleRasterizerWrite, every one, collected or not), the buffer cache's
 /// writes (the same places as g_buffer_write_pages) and TextureCache::WriteMemory. Only the
 /// texture cache's watched-page harvest takes them (TextureCache::TexBankPageGen).
-inline DevicePageFlags g_watch_write_pages{false, true};
+extern DevicePageFlags g_watch_write_pages;
 /// The bank marks' gate: open while any of its users wants it, one bit each: FRITCHII_BANK_FLAGGED
 /// or FRITCHII_BANK_CENSUS non-zero (BankMarksBankCheck, set by the bank check,
 /// BufferCache::CheckNativeBankPagesTracked) and FRITCHII_BIND_SKIP non-zero (BankMarksBindSkip,
@@ -238,6 +245,6 @@ inline void SetBankMarks(u32 user, bool want) noexcept {
 inline std::atomic<u64> g_collected_overflows{0};
 /// FRITCHII_BANK_CENSUS=2: pages the write ring recorded a write to (WriteRing::Record), taken by
 /// the census at each compare. Only while the ring is on.
-inline DevicePageFlags g_ring_write_pages;
+extern DevicePageFlags g_ring_write_pages;
 
 } // namespace Common

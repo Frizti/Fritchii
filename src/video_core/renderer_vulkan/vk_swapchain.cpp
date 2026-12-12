@@ -12,6 +12,7 @@
 #include <android/api-level.h>
 #endif
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/nx2_hitch.h"
 #include "common/settings.h"
@@ -40,6 +41,18 @@ VkSurfaceFormatKHR ChooseSwapSurfaceFormat(vk::Span<VkSurfaceFormatKHR> formats)
                format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     });
     return found != formats.end() ? *found : formats[0];
+}
+
+/// Picks a specific format/colour-space pair when the driver lists it, otherwise falls back to
+/// the ordinary SDR choice. Used to keep an SDR swapchain format available while the active
+/// swapchain is HDR.
+VkSurfaceFormatKHR ChooseSwapSurfaceFormat(vk::Span<VkSurfaceFormatKHR> formats,
+                                           VkFormat wanted_format,
+                                           VkColorSpaceKHR wanted_color_space) {
+    const auto& found = std::find_if(formats.begin(), formats.end(), [&](const auto& format) {
+        return format.format == wanted_format && format.colorSpace == wanted_color_space;
+    });
+    return found != formats.end() ? *found : ChooseSwapSurfaceFormat(formats);
 }
 
 static VkPresentModeKHR ChooseSwapPresentMode(bool has_imm, bool has_mailbox,
@@ -115,6 +128,28 @@ VkCompositeAlphaFlagBitsKHR ChooseAlphaFlags(const VkSurfaceCapabilitiesKHR& cap
 
 } // Anonymous namespace
 
+std::optional<VkSurfaceFormatKHR> ChooseHdrSurfaceFormat(
+    std::span<const VkSurfaceFormatKHR> formats, Settings::HdrSwapchain preferred) {
+    constexpr VkSurfaceFormatKHR hdr10{VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                       VK_COLOR_SPACE_HDR10_ST2084_EXT};
+    constexpr VkSurfaceFormatKHR scrgb{VK_FORMAT_R16G16B16A16_SFLOAT,
+                                       VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT};
+    const auto listed = [&](const VkSurfaceFormatKHR& wanted) {
+        return std::ranges::any_of(formats, [&](const VkSurfaceFormatKHR& format) {
+            return format.format == wanted.format && format.colorSpace == wanted.colorSpace;
+        });
+    };
+    const auto& first = preferred == Settings::HdrSwapchain::Scrgb ? scrgb : hdr10;
+    const auto& second = preferred == Settings::HdrSwapchain::Scrgb ? hdr10 : scrgb;
+    if (listed(first)) {
+        return first;
+    }
+    if (listed(second)) {
+        return second;
+    }
+    return std::nullopt;
+}
+
 Swapchain::Swapchain(
     VkSurfaceKHR_T* surface_,
     const Device& device_,
@@ -128,7 +163,9 @@ Swapchain::Swapchain(
     Create(surface, width_, height_);
 }
 
-Swapchain::~Swapchain() = default;
+Swapchain::~Swapchain() {
+    Common::DisplayHdrMonitor::Instance().SetPresentingHdr(false);
+}
 
 void Swapchain::Create(
     VkSurfaceKHR_T* surface_,
@@ -164,6 +201,7 @@ void Swapchain::Create(
 
     resource_ticks.clear();
     resource_ticks.resize(image_count);
+    ++generation;
 }
 
 bool Swapchain::AcquireNextImage(bool may_flush) {
@@ -297,6 +335,10 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     const auto formats{physical_device.GetSurfaceFormatsKHR(VkSurfaceKHR(surface))};
     const auto present_modes = physical_device.GetSurfacePresentModesKHR(VkSurfaceKHR(surface));
 
+    // Keep the SDR choice available even while the active swapchain is HDR.
+    sdr_image_format = ChooseSwapSurfaceFormat(formats, VK_FORMAT_B8G8R8A8_UNORM,
+                                              VK_COLOR_SPACE_SRGB_NONLINEAR_KHR).format;
+    
     has_mailbox = std::find(present_modes.begin(), present_modes.end(), VK_PRESENT_MODE_MAILBOX_KHR)
                   != present_modes.end();
     has_imm = std::find(present_modes.begin(), present_modes.end(),
@@ -305,7 +347,30 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
                                  VK_PRESENT_MODE_FIFO_RELAXED_KHR) != present_modes.end();
 
     const VkCompositeAlphaFlagBitsKHR alpha_flags{ChooseAlphaFlags(capabilities)};
-    surface_format = ChooseSwapSurfaceFormat(formats);
+    // Read the HDR settings once per swapchain: NeedsRecreation() watches them for live changes.
+    hdr_mode_at_creation = static_cast<u32>(Settings::values.hdr_mode.GetValue());
+    hdr_swapchain_at_creation = static_cast<u32>(Settings::values.hdr_swapchain.GetValue());
+    if (Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off) {
+        const auto hdr_format =
+            ChooseHdrSurfaceFormat(formats, Settings::values.hdr_swapchain.GetValue());
+        if (hdr_format.has_value()) {
+            surface_format = hdr_format.value();
+        } else {
+            LOG_WARNING(Render_Vulkan,
+                        "HDR requested but not supported by the display. Falling back to SDR.");
+            surface_format = ChooseSwapSurfaceFormat(formats);
+        }
+    } else {
+        surface_format = ChooseSwapSurfaceFormat(formats);
+    }
+    LOG_INFO(Render_Vulkan, "Swapchain format {:#x} colour space {:#x} (HDR {})",
+             static_cast<u32>(surface_format.format), static_cast<u32>(surface_format.colorSpace),
+             surface_format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ? "on" : "off");
+
+    // Let the guest-facing HDR queries know whether the host really presents HDR.
+    Common::DisplayHdrMonitor::Instance().SetPresentingHdr(
+        surface_format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+
     present_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
     // For Ocarina of Time's high refresh rate cap (nx2_gsv.h): only FIFO limits it to the display.
     VideoCommon::Nx2Perf::g_present_mode.store(
@@ -416,9 +481,40 @@ void Swapchain::Destroy() {
     swapchain.reset();
 }
 
+void Swapchain::SetHdrMetadata(u16 peak_luminance, u16 reference_white) const {
+    if (surface_format.colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        return;
+    }
+    // The game tone maps to the peak it was told about, so that is the brightest the stream
+    // gets. Mastering primaries are BT.2020 with a D65 white (the colour space's own); the frame
+    // average is not known.
+    const VkHdrMetadataEXT metadata{
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .pNext = nullptr,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = static_cast<float>(peak_luminance),
+        .minLuminance = 0.0f,
+        .maxContentLightLevel = static_cast<float>(peak_luminance),
+        .maxFrameAverageLightLevel = 0.0f,
+    };
+    device.GetLogical().SetHdrMetadataEXT(*swapchain, metadata);
+    LOG_INFO(Render_Vulkan, "HDR10 metadata: peak {} nits (reference white {} nits)",
+             peak_luminance, reference_white);
+}
+
 bool Swapchain::NeedsPresentModeUpdate() const {
     const auto requested_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
     return present_mode != requested_mode;
+}
+
+bool Swapchain::HdrSettingsChanged() const {
+    return !swapchain ||
+           hdr_mode_at_creation != static_cast<u32>(Settings::values.hdr_mode.GetValue()) ||
+           hdr_swapchain_at_creation !=
+               static_cast<u32>(Settings::values.hdr_swapchain.GetValue());
 }
 
 } // namespace Vulkan

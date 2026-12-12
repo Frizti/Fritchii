@@ -8,7 +8,7 @@ namespace Settings {
 
 inline constexpr u64 MarioKartWorldProgramId = 0x0400C3F00006E000ULL;
 
-inline void SetMarioKartWorldRecommendedSettings(Values& settings, bool global) {
+inline void SetMarioKartWorldRecommendedSettings(settings_values& settings, bool global) {
     const auto session = [global](auto& setting, auto value) {
         setting.SetGlobal(global);
         setting.SetValue(value);
@@ -26,7 +26,7 @@ inline void SetMarioKartWorldRecommendedSettings(Values& settings, bool global) 
     session(settings.anti_aliasing, AntiAliasing::Fxaa);
 }
 
-inline bool ApplyMarioKartWorldPreset(Values& settings, u64 program_id, bool accepted) {
+inline bool ApplyMarioKartWorldPreset(settings_values& settings, u64 program_id, bool accepted) {
     if (!accepted || program_id != MarioKartWorldProgramId) {
         return false;
     }

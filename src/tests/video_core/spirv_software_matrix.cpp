@@ -676,13 +676,17 @@ TEST_CASE("8x16x16 cooperative HMMA runs each HMMA as two products through share
         RequireVulkanMemoryModel(code);
         RequireHmmaMatrixTypes(code, 16, 8);
         REQUIRE(fixture.program.info.uses_cooperative_matrix);
-        // Per HMMA: B once, then A and C for each half.
-        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 15);
-        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 6);
-        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 6);
+        // On K=16 the 8x16x16 path splits K into two fp16-rounded products (split_k), so each
+        // count doubles versus K=8: K=8 has B once then A and C per row half (5 loads per HMMA),
+        // K=16 runs both K halves (10 loads per HMMA). Three HMMAs per program.
+        const bool split_k = depth == 16;
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == (split_k ? 30U : 15U));
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == (split_k ? 12U : 6U));
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == (split_k ? 12U : 6U));
         REQUIRE(Instructions(code, 57).empty());  // OpFunctionCall
         REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
-        REQUIRE(fixture.program.shared_memory_size == 2 * 384 * 4);
+        // 8x16x16 uses 512 scratch words per subgroup (vs 384 on the 16x16x16-only path).
+        REQUIRE(fixture.program.shared_memory_size == 2 * 512 * 4);
     }
 }
 

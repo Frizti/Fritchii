@@ -5,7 +5,7 @@
 #include "common/game_presets.h"
 
 namespace {
-void SetConflictingPreferences(Settings::Values& settings, bool per_game) {
+void SetConflictingPreferences(Settings::settings_values& settings, bool per_game) {
     const auto set = [per_game](auto& setting, auto value) {
         setting.SetGlobal(!per_game);
         setting.SetValue(value);
@@ -22,7 +22,7 @@ void SetConflictingPreferences(Settings::Values& settings, bool per_game) {
     set(settings.anti_aliasing, Settings::AntiAliasing::Smaa);
 }
 
-void CheckPreset(const Settings::Values& settings) {
+void CheckPreset(const Settings::settings_values& settings) {
     CHECK(settings.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan);
     CHECK(settings.resolution_setup.GetValue() == Settings::ResolutionSetup::Res1X);
     CHECK(settings.gpu_accuracy.GetValue() == Settings::GpuAccuracy::Low);
@@ -36,7 +36,7 @@ void CheckPreset(const Settings::Values& settings) {
     CHECK(settings.anti_aliasing.GetValue() == Settings::AntiAliasing::Fxaa);
 }
 
-void CheckPreferences(const Settings::Values& settings, bool global = false) {
+void CheckPreferences(const Settings::settings_values& settings, bool global = false) {
     CHECK(settings.renderer_backend.GetValue(global) == Settings::RendererBackend::Null);
     CHECK(settings.resolution_setup.GetValue(global) == Settings::ResolutionSetup::Res2X);
     CHECK(settings.gpu_accuracy.GetValue(global) == Settings::GpuAccuracy::High);
@@ -52,13 +52,13 @@ void CheckPreferences(const Settings::Values& settings, bool global = false) {
 } // namespace
 
 TEST_CASE("Display filter defaults use ScaleForce and no extra AA", "[game_presets]") {
-    auto settings = std::make_unique<Settings::Values>();
+    auto settings = std::make_unique<Settings::settings_values>();
     CHECK(settings->scaling_filter.GetDefault() == Settings::ScalingFilter::ScaleForce);
     CHECK(settings->anti_aliasing.GetDefault() == Settings::AntiAliasing::None);
 }
 
 TEST_CASE("Accepted MKW settings replace visible global preferences", "[game_presets]") {
-    auto settings = std::make_unique<Settings::Values>();
+    auto settings = std::make_unique<Settings::settings_values>();
     SetConflictingPreferences(*settings, false);
     Settings::SetMarioKartWorldRecommendedSettings(*settings, true);
     CheckPreset(*settings);
@@ -69,7 +69,7 @@ TEST_CASE("Accepted MKW settings replace visible global preferences", "[game_pre
 }
 
 TEST_CASE("MKW preset overrides saved settings for the session", "[game_presets]") {
-    auto settings = std::make_unique<Settings::Values>();
+    auto settings = std::make_unique<Settings::settings_values>();
     SetConflictingPreferences(*settings, false);
     SetConflictingPreferences(*settings, true);
     REQUIRE(
@@ -88,7 +88,7 @@ TEST_CASE("MKW preset overrides saved settings for the session", "[game_presets]
 }
 
 TEST_CASE("MKW preset does not change unrelated games", "[game_presets]") {
-    auto settings = std::make_unique<Settings::Values>();
+    auto settings = std::make_unique<Settings::settings_values>();
     SetConflictingPreferences(*settings, false);
     CHECK_FALSE(Settings::ApplyMarioKartWorldPreset(*settings, 0, true));
     CHECK_FALSE(Settings::ApplyMarioKartWorldPreset(*settings,
@@ -99,7 +99,7 @@ TEST_CASE("MKW preset does not change unrelated games", "[game_presets]") {
 }
 
 TEST_CASE("Declining the MKW preset preserves global and per-game preferences", "[game_presets]") {
-    auto settings = std::make_unique<Settings::Values>();
+    auto settings = std::make_unique<Settings::settings_values>();
     for (bool per_game : {false, true}) {
         SetConflictingPreferences(*settings, per_game);
         CHECK_FALSE(Settings::ApplyMarioKartWorldPreset(*settings,
