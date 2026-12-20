@@ -1054,3 +1054,77 @@ TEST_CASE("Built-in Texture Pool x2 doubles the allocator's initial pool size",
     REQUIRE(WordAt(patched, CallOffset) == NopInstruction);
     REQUIRE(WordAt(patched, RoutineOffset) == 0);
 }
+
+TEST_CASE("Built-ins apply to Ocarina 1.0.0 at its own addresses", "[patch_manager]") {
+    // main 33FA6C2C..., the base game.
+    constexpr FileSys::PatchManager::BuildID BaseBuildId{
+        0x33, 0xFA, 0x6C, 0x2C, 0x23, 0x84, 0x82, 0x82, 0xA7, 0x7E,
+        0x8B, 0x88, 0xA0, 0xA9, 0x3F, 0x48, 0x87, 0xC5, 0x59, 0x20,
+    };
+    constexpr size_t Code = sizeof(Loader::NSOHeader);
+    struct Site {
+        size_t offset;
+        u32 original;
+        u32 hook;
+        size_t cave;    // 0: none
+        u32 cave_first; // the routine's first word
+    };
+    constexpr std::array<Site, 5> Sites{{
+        {0x7E7F10, 0x36004228, 0x14000211, 0, 0},                  // Max Resolution
+        {0xB8FF8C, 0xA90127E8, 0x94C15BCD, 0x3BE6EC0, 0xD37FF908}, // Texture Pool x2
+        {0x6B5A08, 0x1E201828, 0x94D4C4FE, 0x3BE6E00, 0x1E201828}, // Dynamic FPS
+        {0x33BA80, 0xB944EAAA, 0x14E2AD00, 0x3BE6E80, 0xB944EAAA}, // Shadow Size Steps
+        {0x78C568, 0x36080088, 0x14D16A4A, 0x3BE6E90, 0x36080168}, // Texture heap tidy-up
+    }};
+    const auto word_at = [](const std::vector<u8>& nso, size_t offset) {
+        u32 word;
+        std::memcpy(&word, nso.data() + Code + offset, sizeof(word));
+        return word;
+    };
+    PatchManagerTestContext context;
+    auto nso = MakeMain(BaseBuildId, 0);
+    nso.resize(Code + 0x4E2FE00 + 0x10);
+    Loader::NSOHeader header;
+    std::memcpy(&header, nso.data(), sizeof(header));
+    header.segments[0].size = 0x3BE6850;
+    header.segments[1].location = 0x3BE7000;
+    header.segments[1].size = 0xC01254;
+    header.segments[2].location = 0x47E9000;
+    header.segments[2].size = 0x4EDCA0;
+    header.segments[2].bss_size = 0x159360;
+    std::memcpy(nso.data(), &header, sizeof(header));
+    for (const Site& site : Sites) {
+        std::memcpy(nso.data() + Code + site.offset, &site.original, sizeof(u32));
+    }
+
+    SECTION("Every hook and routine, with the state and the ways back re-encoded") {
+        const auto patched = context.Manager().PatchNSO(nso, "main");
+        for (const Site& site : Sites) {
+            REQUIRE(word_at(patched, site.offset) == site.hook);
+            if (site.cave != 0) {
+                REQUIRE(word_at(patched, site.cave) == site.cave_first);
+            }
+        }
+        REQUIRE(word_at(patched, 0x3BE6E04) == 0xB000924A); // adrp x10, 0x4e2f000
+        REQUIRE(word_at(patched, 0x3BE6E8C) == 0x171D52FE); // b 0x33ba84
+        REQUIRE(word_at(patched, 0x3BE6E98) == 0x9000924A); // adrp x10, 0x4e2e000
+        REQUIRE(word_at(patched, 0x3BE6EB8) == 0x172E95AD); // b 0x78c56c
+        REQUIRE(word_at(patched, 0x3BE6EBC) == 0x172E95AF); // b 0x78c578
+        // Nothing at 1.1.1's addresses.
+        REQUIRE(word_at(patched, 0x805BD0) == 0);
+        REQUIRE(word_at(patched, 0x6E6CC4) == 0);
+    }
+    SECTION("Another word at a hook leaves that patch out, hook and routine") {
+        std::memcpy(nso.data() + Code + 0x33BA80, &NopInstruction, sizeof(u32));
+        const auto patched = context.Manager().PatchNSO(nso, "main");
+        REQUIRE(word_at(patched, 0x33BA80) == NopInstruction);
+        REQUIRE(word_at(patched, 0x3BE6E80) == 0);
+        REQUIRE(word_at(patched, 0x78C568) == 0x14D16A4A);
+    }
+    SECTION("A routine's place that is not free leaves that patch out") {
+        std::memcpy(nso.data() + Code + 0x3BE6E10, &NopInstruction, sizeof(u32));
+        const auto patched = context.Manager().PatchNSO(nso, "main");
+        REQUIRE(word_at(patched, 0x6B5A08) == 0x1E201828);
+        REQUIRE(word_at(patched, 0x3BE6E00) == 0);
+    }
+}

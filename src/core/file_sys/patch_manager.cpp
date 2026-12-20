@@ -68,12 +68,23 @@ struct BuiltinPatchRecord {
     const char* need_env = nullptr;
 };
 
+/// A built-in's records and state for another build of its module.
+struct BuiltinPatchBuild {
+    std::string_view build_id;
+    std::span<const BuiltinPatchRecord> records;
+    size_t state_offset = 0;
+    size_t state_size = 0;
+};
+
 struct BuiltinPatch {
     std::string_view name;
     u64 title_id;
     std::string_view module;
     std::string_view build_id;
     std::span<const BuiltinPatchRecord> records;
+    /// The same patch for other builds of the module (another version of the game): one name and
+    /// one Add-Ons switch for all of them.
+    std::span<const BuiltinPatchBuild> other_builds{};
     /// When set, the patch applies only while this environment variable is 1 (A/B before it
     /// becomes a default).
     const char* enable_env = nullptr;
@@ -1298,6 +1309,121 @@ constexpr auto TEX_GAP_RECORDS = [] {
     return records;
 }();
 
+// Ocarina of Time 1.0.0 (the base game, main 33FA6C2C...): the same code at other addresses. Its
+// executable padding is main+0x3BE6850..0x3BE7000 (KaeGae Core and sloperinaGZ use
+// main+0x3BE6900..0x3BE6D50) and its BSS ends at main+0x4E30000. The routines go to main+0x3BE6E00
+// and their state keeps 1.1.1's offset within its page, so only the branches and each adrp differ.
+// Not moved: the water ripples, the high refresh mode and its fixes, the render heights.
+constexpr std::string_view OOT_BASE_BUILD_ID = "33FA6C2C23848282A77E8B88A0A93F4887C55920";
+
+template <size_t N>
+constexpr std::array<u8, N> WithWord(std::array<u8, N> bytes, size_t offset,
+                                     std::array<u8, 4> word) {
+    for (size_t i = 0; i < word.size(); ++i) {
+        bytes[offset + i] = word[i];
+    }
+    return bytes;
+}
+
+// A hook over one checked word, then a routine in free padding, each word checked to be zero.
+template <size_t N>
+constexpr std::array<BuiltinPatchRecord, 1 + N / 4> HookAndCave(size_t hook_offset,
+                                                              std::span<const u8> hook,
+                                                              u32 original, size_t cave_offset,
+                                                              const std::array<u8, N>& cave) {
+    std::array<BuiltinPatchRecord, 1 + N / 4> records{};
+    records[0] = BuiltinPatchRecord{
+        .module_offset = hook_offset, .bytes = hook, .checked = true, .original = original};
+    for (size_t i = 1, offset = 0; offset < N; ++i, offset += 4) {
+        records[i] = BuiltinPatchRecord{.module_offset = cave_offset + offset,
+                                        .bytes = std::span<const u8>{cave}.subspan(offset, 4),
+                                        .checked = true,
+                                        .original = 0};
+    }
+    return records;
+}
+
+// The fixed scale is 1.0 of what 1.0.0 renders at most: 2134x1200 docked, 1600x900 handheld.
+constexpr std::array<u8, 4> BASE_MAX_RESOLUTION_BRANCH{0x11, 0x02, 0x00, 0x14}; // b 0x7e8754
+constexpr std::array BASE_MAX_RESOLUTION_RECORDS{
+    BuiltinPatchRecord{.module_offset = 0x7E7F10,
+                       .bytes = BASE_MAX_RESOLUTION_BRANCH,
+                       .checked = true,
+                       .original = 0x36004228}, // tbz w8, #0, 0x7e8754
+};
+constexpr std::array BASE_MAX_RESOLUTION_BUILDS{
+    BuiltinPatchBuild{.build_id = OOT_BASE_BUILD_ID, .records = BASE_MAX_RESOLUTION_RECORDS},
+};
+
+constexpr std::array<u8, 4> BASE_TEXTURE_POOL_CALL{0xCD, 0x5B, 0xC1, 0x94}; // bl 0x3be6ec0
+constexpr auto BASE_TEXTURE_POOL_RECORDS = HookAndCave(
+    0xB8FF8C, BASE_TEXTURE_POOL_CALL, 0xA90127E8, 0x3BE6EC0, TEXTURE_POOL_ROUTINE);
+constexpr std::array BASE_TEXTURE_POOL_BUILDS{
+    BuiltinPatchBuild{.build_id = OOT_BASE_BUILD_ID, .records = BASE_TEXTURE_POOL_RECORDS},
+};
+
+constexpr std::array<u8, 4> BASE_DYNAMIC_FPS_CALL{0xFE, 0xC4, 0xD4, 0x94}; // bl 0x3be6e00
+// adrp x10, 0x4e2f000 (Dark's timer state at main+0x4E2FE00)
+constexpr auto BASE_DYNAMIC_FPS_ROUTINE =
+    WithWord(DYNAMIC_FPS_ROUTINE, 0x04, {0x4A, 0x92, 0x00, 0xB0});
+constexpr auto BASE_DYNAMIC_FPS_RECORDS = HookAndCave(
+    0x6B5A08, BASE_DYNAMIC_FPS_CALL, 0x1E201828, 0x3BE6E00, BASE_DYNAMIC_FPS_ROUTINE);
+constexpr std::array BASE_DYNAMIC_FPS_BUILDS{
+    BuiltinPatchBuild{.build_id = OOT_BASE_BUILD_ID,
+                      .records = BASE_DYNAMIC_FPS_RECORDS,
+                      .state_offset = 0x4E2FE00,
+                      .state_size = 0x10},
+};
+
+constexpr std::array<u8, 4> BASE_SHADOW_STEPS_BRANCH{0x00, 0xAD, 0xE2, 0x14}; // b 0x3be6e80
+constexpr std::array<u8, 16> BASE_SHADOW_STEPS_ROUTINE{
+    0xAA, 0xEA, 0x44, 0xB9, 0x4A, 0xFD, 0x00, 0x11, // ldr w10, [x21, #0x4e8] ; add w10, w10, #0x3f
+    0x4A, 0x65, 0x1A, 0x12, 0xFE, 0x52, 0x1D, 0x17, // and w10, w10, #0xffffffc0 ; b 0x33ba84
+};
+constexpr auto BASE_SHADOW_STEPS_RECORDS = HookAndCave(
+    0x33BA80, BASE_SHADOW_STEPS_BRANCH, 0xB944EAAA, 0x3BE6E80, BASE_SHADOW_STEPS_ROUTINE);
+constexpr std::array BASE_SHADOW_STEPS_BUILDS{
+    BuiltinPatchBuild{.build_id = OOT_BASE_BUILD_ID, .records = BASE_SHADOW_STEPS_RECORDS},
+};
+
+constexpr std::array<u8, 4> BASE_TEX_GAP_HOOK{0x4A, 0x6A, 0xD1, 0x14}; // b 0x3be6e90
+// adrp x10, 0x4e2e000 (the last ask at main+0x4E2EFA0) ; b 0x78c56c (ask) ; b 0x78c578 (skip)
+constexpr auto BASE_TEX_GAP_STUB =
+    WithWord(WithWord(WithWord(TEX_GAP_STUB, 0x08, {0x4A, 0x92, 0x00, 0x90}), 0x28,
+                      {0xAD, 0x95, 0x2E, 0x17}),
+             0x2C, {0xAF, 0x95, 0x2E, 0x17});
+constexpr auto BASE_TEX_GAP_RECORDS =
+    HookAndCave(0x78C568, BASE_TEX_GAP_HOOK, 0x36080088, 0x3BE6E90, BASE_TEX_GAP_STUB);
+constexpr std::array BASE_TEX_GAP_BUILDS{
+    BuiltinPatchBuild{.build_id = OOT_BASE_BUILD_ID,
+                      .records = BASE_TEX_GAP_RECORDS,
+                      .state_offset = 0x4E2EFA0,
+                      .state_size = TEX_GAP_STATE_SIZE},
+};
+
+// What the 1.0.0 encodings say, checked against the offsets they are meant for.
+constexpr u32 EncodeB(size_t from, size_t to) {
+    return EncodeBl(from, to) - 0x80000000U;
+}
+static_assert(InstructionAt(BASE_MAX_RESOLUTION_BRANCH, 0) == EncodeB(0x7E7F10, 0x7E8754));
+static_assert(InstructionAt(BASE_TEXTURE_POOL_CALL, 0) == EncodeBl(0xB8FF8C, 0x3BE6EC0));
+static_assert(InstructionAt(BASE_DYNAMIC_FPS_CALL, 0) == EncodeBl(0x6B5A08, 0x3BE6E00));
+static_assert(AdrpTarget(0x3BE6E00 + 0x04, InstructionAt(BASE_DYNAMIC_FPS_ROUTINE, 0x04)) +
+                  AddImmediate(InstructionAt(BASE_DYNAMIC_FPS_ROUTINE, 0x08)) ==
+              0x4E2FE00);
+static_assert(InstructionAt(BASE_SHADOW_STEPS_BRANCH, 0) == EncodeB(0x33BA80, 0x3BE6E80));
+static_assert(InstructionAt(BASE_SHADOW_STEPS_ROUTINE, 0x0C) == EncodeB(0x3BE6E80 + 0x0C, 0x33BA84));
+static_assert(InstructionAt(BASE_TEX_GAP_HOOK, 0) == EncodeB(0x78C568, 0x3BE6E90));
+static_assert(AdrpTarget(0x3BE6E90 + 0x08, InstructionAt(BASE_TEX_GAP_STUB, 0x08)) + 0xFA0 ==
+              0x4E2EFA0);
+static_assert(InstructionAt(BASE_TEX_GAP_STUB, 0x28) == EncodeB(0x3BE6E90 + 0x28, 0x78C56C));
+static_assert(InstructionAt(BASE_TEX_GAP_STUB, 0x2C) == EncodeB(0x3BE6E90 + 0x2C, 0x78C578));
+// The routines in order, inside the padding and clear of each other.
+static_assert(0x3BE6E00 + BASE_DYNAMIC_FPS_ROUTINE.size() <= 0x3BE6E80 &&
+              0x3BE6E80 + BASE_SHADOW_STEPS_ROUTINE.size() <= 0x3BE6E90 &&
+              0x3BE6E90 + BASE_TEX_GAP_STUB.size() <= 0x3BE6EC0 &&
+              0x3BE6EC0 + TEXTURE_POOL_ROUTINE.size() <= 0x3BE7000);
+
 constexpr std::array BUILTIN_PATCHES{
     BuiltinPatch{
         .name = MAX_RESOLUTION_NAME,
@@ -1305,6 +1431,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = MAX_RESOLUTION_RECORDS,
+        .other_builds = BASE_MAX_RESOLUTION_BUILDS,
         .disable_env = "EDEN_NX2_NO_MAX_RES",
     },
     // With Max Resolution the guard house outgrows the initial pool and dereferences a null
@@ -1315,6 +1442,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = TEXTURE_POOL_RECORDS,
+        .other_builds = BASE_TEXTURE_POOL_BUILDS,
     },
     // Before Dark's: it contains his routine and replaces it while applied. Off by default; only
     // listed in Add-Ons while the setting is on.
@@ -1335,6 +1463,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = DYNAMIC_FPS_RECORDS,
+        .other_builds = BASE_DYNAMIC_FPS_BUILDS,
     },
     // After Dark's (v5.8, a ported finding): his mode ran trunc(step) ripple
     // passes, so at a 60 fps cap some frames ran none and below 60 the ripples ran slow.
@@ -1393,6 +1522,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = SHADOW_STEPS_RECORDS,
+        .other_builds = BASE_SHADOW_STEPS_BUILDS,
         // On by default since the pot room run (2026-11-12): new depth images while strafing at
         // the town wall 4,000-10,000 -> 30-90 per 600 frames, frames 20.5-26 -> 18.4-18.8 ms,
         // shadows unchanged in the screenshot. FRITCHII_NO_SHADOW_STEPS=1 turns it off.
@@ -1406,6 +1536,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = TEX_GAP_RECORDS,
+        .other_builds = BASE_TEX_GAP_BUILDS,
         .disable_env = "FRITCHII_NO_TEX_COMPACT_GAP",
         .state_offset = TEX_GAP_STATE_OFFSET,
         .state_size = TEX_GAP_STATE_SIZE,
@@ -1513,7 +1644,7 @@ constexpr bool PatchWordRunsOnJit(u32 word) {
 static_assert(!PatchWordRunsOnJit(0xD53BE049U), "CNTVCT_EL0 must be refused");
 static_assert(PatchWordRunsOnJit(0xD53BE029U), "CNTPCT_EL0 must pass");
 static_assert(std::ranges::all_of(BUILTIN_PATCHES, [](const BuiltinPatch& patch) {
-                  return std::ranges::all_of(patch.records, [](const BuiltinPatchRecord& record) {
+                  const auto runs = [](const BuiltinPatchRecord& record) {
                       if (record.module_offset % 4 != 0 || record.bytes.size() % 4 != 0) {
                           return true;
                       }
@@ -1526,9 +1657,36 @@ static_assert(std::ranges::all_of(BUILTIN_PATCHES, [](const BuiltinPatch& patch)
                           }
                       }
                       return true;
-                  });
+                  };
+                  return std::ranges::all_of(patch.records, runs) &&
+                         std::ranges::all_of(patch.other_builds,
+                                             [&](const BuiltinPatchBuild& other) {
+                                                 return std::ranges::all_of(other.records, runs);
+                                             });
               }),
               "a built-in patch reads or writes a system register the JIT does not translate");
+
+/// What a built-in writes into a build of its module, if anything. PatchNSO's build id has its
+/// trailing zeros cut, the table's are whole.
+std::optional<BuiltinPatchBuild> BuiltinBuildFor(const BuiltinPatch& patch,
+                                                 std::string_view build_id) {
+    const auto same = [build_id](std::string_view id) {
+        const auto trim = [](std::string_view text) {
+            return text.substr(0, text.find_last_not_of('0') + 1);
+        };
+        return trim(id) == trim(build_id);
+    };
+    if (same(patch.build_id)) {
+        return BuiltinPatchBuild{patch.build_id, patch.records, patch.state_offset,
+                                 patch.state_size};
+    }
+    for (const BuiltinPatchBuild& other : patch.other_builds) {
+        if (same(other.build_id)) {
+            return other;
+        }
+    }
+    return std::nullopt;
+}
 
 // Whether [offset, offset + size) of a module (offsets after its NSO header) lies in its BSS.
 bool InModuleBss(const Loader::NSOHeader& header, u64 offset, u64 size) {
@@ -2165,7 +2323,11 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             if (patch.title_id != title_id || patch.module != name) {
                 continue;
             }
-            for (const BuiltinPatchRecord& record : patch.records) {
+            const auto build = BuiltinBuildFor(patch, build_id);
+            if (!build) {
+                continue;
+            }
+            for (const BuiltinPatchRecord& record : build->records) {
                 const size_t offset = sizeof(Loader::NSOHeader) + record.module_offset;
                 if (out.size() >= offset + record.bytes.size()) {
                     bytes.emplace_back(record.module_offset,
@@ -2245,7 +2407,8 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             LOG_INFO(Loader, "    - Skipping \"{}\": disabled in Add-Ons", patch.name);
             continue;
         }
-        if (patch.build_id != build_id) {
+        const auto build = BuiltinBuildFor(patch, build_id);
+        if (!build) {
             LOG_INFO(Loader, "    - Skipping \"{}\": build id {} is not {}", patch.name, build_id,
                      patch.build_id);
             continue;
@@ -2256,15 +2419,16 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                      MAX_RESOLUTION_NAME);
             continue;
         }
-        if (patch.state_size != 0 && !InModuleBss(header, patch.state_offset, patch.state_size)) {
+        if (build->state_size != 0 &&
+            !InModuleBss(header, build->state_offset, build->state_size)) {
             LOG_WARNING(Loader, "    - Skipping \"{}\": its state at {}+{:#x} is outside BSS",
-                        patch.name, name, patch.state_offset);
+                        patch.name, name, build->state_offset);
             continue;
         }
         // Every record must fit and hold its original bytes, and none may have been patched by a
         // user mod already (the mod's patch is used then, for all records).
         bool apply = true;
-        for (const BuiltinPatchRecord& record : patch.records) {
+        for (const BuiltinPatchRecord& record : build->records) {
             if (BuiltinRecordSkipped(record)) {
                 continue;
             }
@@ -2307,7 +2471,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         if (!apply) {
             continue;
         }
-        for (const BuiltinPatchRecord& record : patch.records) {
+        for (const BuiltinPatchRecord& record : build->records) {
             if (BuiltinRecordSkipped(record)) {
                 // (a word kept for its switch, skipped while the switch is not 1: no line)
                 if (record.skip_env != nullptr) {
@@ -2320,7 +2484,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                         record.bytes.data(), record.bytes.size());
         }
         LOG_INFO(Loader, "    - Applying built-in patch \"{}\" ({} records) to {}", patch.name,
-                 patch.records.size(), name);
+                 build->records.size(), name);
         if (!patch.replaces.empty()) {
             replaced.push_back(patch.replaces);
         }
